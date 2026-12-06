@@ -134,7 +134,6 @@ set(PLUGIN_SOURCES
     src/logger.c
     src/updates.c
 
-    src/libs/freetype_scu.c
     src/libs/nanosvgrast3.c
     src/libs/stb_rect_pack.c
     src/libs/stb_image.c
@@ -158,8 +157,6 @@ set(PLUGIN_INCLUDE
     modules/sokol_gfx_multiinstance
     modules/wip_libs/src/
     modules/xvg/
-    modules/freetype/include
-    modules/freetype/src/base
 
     src/libs
     src/shaders/
