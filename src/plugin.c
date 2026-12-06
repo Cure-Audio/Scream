@@ -99,6 +99,7 @@ void* cplug_createPlugin(CplugHostContext* ctx)
     expected_max_memory += sizeof(float) * 2048 * 9600 * 2;
     // just to be safe
     expected_max_memory += 1024 * 1024; // 1mb
+    expected_max_memory += sizeof(CParams);
 
     LinkedArena* arena = linked_arena_create(expected_max_memory);
     p                  = linked_arena_alloc(arena, sizeof(*p));
@@ -115,38 +116,31 @@ void* cplug_createPlugin(CplugHostContext* ctx)
     for (int i = 0; i < ARRLEN(p->lfo_loop_type); i++)
         p->lfo_loop_type[i] = LFO_RETRIG;
 
-    for (int i = 0; i < ARRLEN(p->main_params); i++)
-        p->main_params[i] = cplug_getDefaultParameterValue(p, i);
+    // Reads defaults through cplug_getDefaultParameterValue, which needs p->cplug_ctx
+    p->params = linked_arena_alloc(arena, sizeof(*p->params));
+    memset(p->params, 0, sizeof(*p->params));
+    cparams_init_cplug(p->params, p);
 
-    p->main_params[PARAM_CUTOFF]    = 0.85;
-    p->main_params[PARAM_SCREAM]    = 0.465f;
-    p->main_params[PARAM_RESONANCE] = 1;
-
-    memcpy(p->audio_params, p->main_params, sizeof(p->main_params));
-    _Static_assert(sizeof(p->main_params) == sizeof(p->audio_params));
+    // A new instance starts with these, which aren't the defaults a double click resets to
+    cparams_load_begin(p->params);
+    cparams_load_set(p->params, PARAM_CUTOFF, 0.85);
+    cparams_load_set(p->params, PARAM_SCREAM, 0.465f);
+    cparams_load_set(p->params, PARAM_RESONANCE, 1);
+    cparams_load_end(p->params);
 
     for (int i = 0; i < ARRLEN(p->lfos); i++)
     {
         LFO* lfo = p->lfos + i;
-        for (int j = 0; j < ARRLEN(lfo->points); j++)
+        for (int j = 0; j < ARRLEN(lfo->patterns); j++)
         {
-            xarr_setcap(lfo->points[j], (4 * MAX_PATTERN_LENGTH_PATTERNS));
-
             lfo->grid_x[j] = 4;
             lfo->grid_y[j] = 4;
 
-            // for (int k = 0; k < lfo->pattern_length[j]; k++)
-            // {
-            // float    x1  = k;
-            float  x1  = 0;
-            float  x2  = x1 + 0.5;
-            xvec3f pt1 = {x1, 0, 0.5};
-            xvec3f pt2 = {x2, 1, 0.5};
-            xarr_push(lfo->points[j], pt1);
-            xarr_push(lfo->points[j], pt2);
-            // }
-            // xvec3f(*points_view)[32] = (void*)(lfo->points[j]);
-            // xassert(false);
+            LFOPoints* lp = &lfo->patterns[j].main;
+            lp->count     = 2;
+            lp->points[0] = (xvec3f){0, 0, 0.5};
+            lp->points[1] = (xvec3f){0.5, 1, 0.5};
+            lfo_pattern_init(&lfo->patterns[j]);
         }
     }
 
@@ -170,6 +164,8 @@ void* cplug_createPlugin(CplugHostContext* ctx)
     g_synth.filter_on = false;
 #endif
 
+    plugin_register(p);
+
     return p;
 }
 
@@ -180,14 +176,7 @@ void cplug_destroyPlugin(void* _p)
     updates_deinit();
 
     Plugin* p = _p;
-    for (int i = 0; i < ARRLEN(p->lfos); i++)
-    {
-        LFO* lfo = p->lfos + i;
-        for (int j = 0; j < ARRLEN(lfo->points); j++)
-        {
-            xarr_free(lfo->points[j]);
-        }
-    }
+    plugin_unregister(p);
 
 #ifdef CPLUG_BUILD_STANDALONE
     synth_deinit(&g_synth);
@@ -229,10 +218,10 @@ void cplug_setSampleRateAndBlockSize(void* _p, double sampleRate, uint32_t maxBl
         adsr_set_params(&s->autogain_adsr, 0.020, 0.001, 1, 0.1, sampleRate);
 
         for (int i = 0; i < ARRLEN(s->values); i++)
-            smoothvalue_reset(&s->values[i], p->audio_params[i]);
+            smoothvalue_reset(&s->values[i], cparams_get(p->params, i));
     }
 
-    smoothvalue_reset(&p->output_gain, p->main_params[PARAM_OUTPUT_GAIN]);
+    smoothvalue_reset(&p->output_gain, cparams_get(p->params, PARAM_OUTPUT_GAIN));
 
 #ifdef CPLUG_BUILD_STANDALONE
     synth_prepare(&g_synth, sampleRate);
@@ -281,6 +270,44 @@ const double SYNC_VALUES[] = {
 _Static_assert(ARRLEN(SYNC_VALUES) == LFO_RATE_COUNT, "");
 // clang-format on
 
+enum
+{
+    LFO_PATTERN_SLOT_MASK = 3,
+    LFO_PATTERN_FRESH     = 4,
+};
+
+void lfo_pattern_init(LFOPattern* pat)
+{
+    xassert(pat->main.count <= IMP_MAX_POINTS);
+    for (int i = 0; i < ARRLEN(pat->slots); i++)
+        pat->slots[i] = pat->main;
+    pat->back  = 0;
+    pat->front = 1;
+    xatomic_store_u32(&pat->middle, 2);
+}
+
+void lfo_pattern_publish(LFOPattern* pat)
+{
+    xassert(pat->main.count <= IMP_MAX_POINTS);
+    LFOPoints* dst = &pat->slots[pat->back];
+    dst->count     = pat->main.count;
+    memcpy(dst->points, pat->main.points, sizeof(*dst->points) * dst->count);
+
+    const uint32_t prev = xatomic_exchange_u32(&pat->middle, pat->back | LFO_PATTERN_FRESH);
+    pat->back           = prev & LFO_PATTERN_SLOT_MASK;
+}
+
+const LFOPoints* lfo_pattern_read(LFOPattern* pat)
+{
+    // Only main sets FRESH, and only audio clears it. So if it's set here, the exchange takes that published slot
+    if (xatomic_load_u32(&pat->middle) & LFO_PATTERN_FRESH)
+    {
+        const uint32_t prev = xatomic_exchange_u32(&pat->middle, pat->front);
+        pat->front          = prev & LFO_PATTERN_SLOT_MASK;
+    }
+    return &pat->slots[pat->front];
+}
+
 void render_lfo(Plugin* p, float* buffer, int num_samples, int lfo_idx)
 {
     LINKED_ARENA_LEAK_DETECT_BEGIN(p->audio_arena);
@@ -291,36 +318,26 @@ void render_lfo(Plugin* p, float* buffer, int num_samples, int lfo_idx)
     // Inspect in debugger
     float(*buffer_view)[512] = (void*)buffer;
 
-    const double pattern_v   = p->audio_params[PARAM_PATTERN_LFO_1 + lfo_idx];
+    const double pattern_v   = cparams_audio_get(p->params, PARAM_PATTERN_LFO_1 + lfo_idx);
     const int    pattern_idx = xm_droundi(pattern_v * (NUM_LFO_PATTERNS - 1));
 
-    xvec3f* points     = NULL;
-    int     num_points = 0;
-    // !!!
-    {
-        xt_spinlock_lock(&lfo->spinlocks[pattern_idx]);
-
-        num_points = xarr_len(lfo->points[pattern_idx]);
-        // const double pattern_length = xt_atomic_load_i32((xt_atomic_int32_t*)&lfo->pattern_length[pattern_idx]);
-        points = linked_arena_alloc(p->audio_arena, num_points * sizeof(*points));
-        memcpy(points, lfo->points[pattern_idx], num_points * sizeof(*points));
-
-        xt_spinlock_unlock(&lfo->spinlocks[pattern_idx]);
-    }
+    const LFOPoints* lp         = lfo_pattern_read(&lfo->patterns[pattern_idx]);
+    const xvec3f*    points     = lp->points;
+    const int        num_points = lp->count;
 
     const xvec3f* points_start     = points;
     const xvec3f* points_end       = points_start + num_points;
-    const xvec3f(*points_view)[64] = (void*)points;
+    const xvec3f(*points_view)[64] = (const void*)points;
 
     ParamID sync_param_idx = PARAM_SYNC_RATE_LFO_1 + lfo_idx;
     ParamID sec_param_idx  = PARAM_SEC_RATE_LFO_1 + lfo_idx;
     ParamID type_param_idx = PARAM_RATE_TYPE_LFO_1 + lfo_idx;
 
-    const LFORate lfo_rate_idx = (int)p->audio_params[sync_param_idx];
+    const LFORate lfo_rate_idx = (int)cparams_audio_get(p->params, sync_param_idx);
     xassert(lfo_rate_idx >= 0 && lfo_rate_idx < ARRLEN(SYNC_VALUES));
 
-    const bool   is_ms          = p->audio_params[type_param_idx] >= 0.5;
-    const double rate_sec_as_hz = 1.0 / denormalise_sec(p->audio_params[sec_param_idx]);
+    const bool   is_ms          = cparams_audio_get(p->params, type_param_idx) >= 0.5;
+    const double rate_sec_as_hz = 1.0 / denormalise_sec(cparams_audio_get(p->params, sec_param_idx));
 
     const double      rate_sync_as_hz = p->bpm / (SYNC_VALUES[lfo_rate_idx] * 240);
     const double      beat_inc        = (is_ms ? rate_sec_as_hz : rate_sync_as_hz) / p->sample_rate;
@@ -398,7 +415,6 @@ void render_lfo(Plugin* p, float* buffer, int num_samples, int lfo_idx)
         }
     }
 
-    linked_arena_release(p->audio_arena, points);
     LINKED_ARENA_LEAK_DETECT_END(p->audio_arena);
 }
 
@@ -465,7 +481,7 @@ void process_audio(Plugin* p, float** output, int start_sample, int num_frames)
         struct FilterState s = p->state[ch];
 
         for (int i = 0; i < ARRLEN(s.values); i++)
-            smoothvalue_set_target(&s.values[i], p->audio_params[i], param_smoothing_time);
+            smoothvalue_set_target(&s.values[i], cparams_audio_get(p->params, i), param_smoothing_time);
 
         float lp_cutoff = s.values[PARAM_CUTOFF].current;
         float hp_cutoff = s.values[PARAM_SCREAM].current;
@@ -540,7 +556,7 @@ void process_audio(Plugin* p, float** output, int start_sample, int num_frames)
                     xvec2f next                  = {.u64 = p->gui_input_peak_gain};
                     next.data[ch]                = peak_input * in_gain;
 
-                    xt_atomic_store_u64(&p->gui_input_peak_gain, next.u64);
+                    xatomic_store_u64(&p->gui_input_peak_gain, next.u64);
 
                     p->_gui_input_last_peak.data[ch] = 0;
                 }
@@ -697,7 +713,7 @@ void handle_midi(Plugin* p, const CplugEvent* e)
             if (retrig_on)
             {
                 p->lfos[lfo_idx].phase = 0;
-                xt_atomic_store_u8(&p->gui_retrig_flag, 1);
+                xatomic_store_u8(&p->gui_retrig_flag, 1);
             }
         }
 
@@ -710,8 +726,7 @@ void handle_midi(Plugin* p, const CplugEvent* e)
 void cplug_process(void* _p, CplugProcessContext* ctx)
 {
     DISABLE_DENORMALS
-    Plugin* p                     = _p;
-    bool    should_post_to_global = false;
+    Plugin* p = _p;
 
     LINKED_ARENA_LEAK_DETECT_BEGIN(p->audio_arena);
 
@@ -719,9 +734,16 @@ void cplug_process(void* _p, CplugProcessContext* ctx)
     p->num_process_callbacks++;
 #endif // DEBUG
 
-    // Dequeue events sent from main thread
+    // Param changes made off the audio thread (GUI, host, state loads). DSP reads them with cparams_audio_get()
     {
-        // Audio thread has chance to respond to incoming GUI events before being sent to the host
+        uint32_t idx = 0;
+        cparams_audio_events_begin(p->params);
+        while (cparams_audio_events_next(p->params, &idx))
+            ;
+    }
+
+    // MIDI from the GUI's keyboard
+    {
         int head = cplug_atomic_load_i32(&p->queue_audio_head) & EVENT_QUEUE_MASK;
         int tail = cplug_atomic_load_i32(&p->queue_audio_tail);
 
@@ -733,52 +755,6 @@ void cplug_process(void* _p, CplugProcessContext* ctx)
 
             switch (event->type)
             {
-            case CPLUG_EVENT_PARAM_CHANGE_UPDATE:
-            case EVENT_SET_PARAMETER:
-            case EVENT_SET_PARAMETER_NOTIFYING_HOST:
-            {
-                audio_set_param(p, event->parameter.id, event->parameter.value);
-                // println("Dequeue audio (%u) - %u %f", tail, event->type, event->parameter.value);
-
-                if (event->type == CPLUG_EVENT_PARAM_CHANGE_UPDATE)
-                {
-                    bool       ok     = true;
-                    CplugEvent e2     = *event;
-                    e2.parameter.type = CPLUG_EVENT_PARAM_CHANGE_UPDATE;
-                    ok                = ok && ctx->enqueueEvent(ctx, &e2, 0);
-                    if (!ok)
-                    {
-                        println(
-                            "[AUDIO] Failed to notify host of parameter change. Context: Event (%u)",
-                            CPLUG_EVENT_PARAM_CHANGE_UPDATE);
-                    }
-                }
-                else if (event->type == EVENT_SET_PARAMETER_NOTIFYING_HOST)
-                {
-                    bool       ok     = true;
-                    CplugEvent e2     = *event;
-                    e2.parameter.type = CPLUG_EVENT_PARAM_CHANGE_BEGIN;
-                    ok                = ok && ctx->enqueueEvent(ctx, &e2, 0);
-                    e2.parameter.type = CPLUG_EVENT_PARAM_CHANGE_UPDATE;
-                    ok                = ok && ctx->enqueueEvent(ctx, &e2, 0);
-                    e2.parameter.type = CPLUG_EVENT_PARAM_CHANGE_END;
-                    ok                = ok && ctx->enqueueEvent(ctx, &e2, 0);
-                    if (!ok)
-                    {
-                        println(
-                            "[AUDIO] Failed to notify host of parameter change. Context: Event: (%u)",
-                            EVENT_SET_PARAMETER_NOTIFYING_HOST);
-                    }
-                }
-                break;
-            }
-            case CPLUG_EVENT_PARAM_CHANGE_BEGIN:
-            case CPLUG_EVENT_PARAM_CHANGE_END:
-            {
-                bool ok = ctx->enqueueEvent(ctx, event, 0);
-                CPLUG_LOG_ASSERT(ok);
-                break;
-            }
             case CPLUG_EVENT_MIDI:
             {
                 handle_midi(p, event);
@@ -848,9 +824,9 @@ void cplug_process(void* _p, CplugProcessContext* ctx)
             if (!retrig_on)
             {
                 ParamID rate_param_id = PARAM_SYNC_RATE_LFO_1 + lfo_idx;
-                xassert(rate_param_id < ARRLEN(p->audio_params));
+                xassert(rate_param_id < PARAM_COUNT);
 
-                LFORate rate_idx = p->audio_params[rate_param_id];
+                LFORate rate_idx = cparams_audio_get(p->params, rate_param_id);
                 xassert(rate_idx >= 0 && rate_idx < ARRLEN(SYNC_VALUES));
 
                 double phase  = p->last_playhead_beats / SYNC_VALUES[rate_idx];
@@ -863,14 +839,25 @@ void cplug_process(void* _p, CplugProcessContext* ctx)
 
     while (ctx->dequeueEvent(ctx, &event, frame))
     {
+        if (event.type == CPLUG_EVENT_PARAM_CHANGE_UPDATE)
+        {
+            // The store doesn't validate: clamp to the range, and drop NaN
+            uint32_t   idx    = 0;
+            const bool known  = cparams_index_of(p->params, event.parameter.id, &idx);
+            const bool is_nan = event.parameter.value != event.parameter.value;
+            if (known && !is_nan)
+            {
+                event.parameter.value = param_clamp(idx, event.parameter.value);
+                cparams_cplug_event(p->params, &event, &idx);
+            }
+            continue;
+        }
+
         switch (event.type)
         {
         case CPLUG_EVENT_UNHANDLED_EVENT:
-            break;
-        case CPLUG_EVENT_PARAM_CHANGE_UPDATE:
-            send_to_main_event_queue(p, event);
-            audio_set_param(p, event.parameter.id, event.parameter.value);
-            should_post_to_global = true;
+        case CPLUG_EVENT_PARAM_CHANGE_BEGIN:
+        case CPLUG_EVENT_PARAM_CHANGE_END:
             break;
 
         case CPLUG_EVENT_MIDI:
@@ -989,7 +976,7 @@ void cplug_process(void* _p, CplugProcessContext* ctx)
                         bool should_set_flag =
                             (p->selected_lfo_idx == 0 && retrig_lfo_1) || (p->selected_lfo_idx == 1 && retrig_lfo_2);
                         if (should_set_flag)
-                            xt_atomic_store_u8(&p->gui_retrig_flag, 1);
+                            xatomic_store_u8(&p->gui_retrig_flag, 1);
 
                         break;
                     }
@@ -1009,7 +996,7 @@ void cplug_process(void* _p, CplugProcessContext* ctx)
             {
                 smoothvalue_set_target(
                     &p->output_gain,
-                    p->audio_params[PARAM_OUTPUT_GAIN],
+                    cparams_audio_get(p->params, PARAM_OUTPUT_GAIN),
                     xm_droundi(p->sample_rate * 0.05));
                 for (unsigned ch = 0; ch < 2; ch++)
                 {
@@ -1056,20 +1043,17 @@ void cplug_process(void* _p, CplugProcessContext* ctx)
     //         {
     //             float Hz   = voc->unison.increment[0] * p->sample_rate;
     //             int   midi = xm_lerpf(xm_fast_normalise_Hz1(Hz), MIDI_NOTE_NUM_20Hz, MIDI_NOTE_NUM_20kHz);
-    //             xt_atomic_store_f32(&p->gui_osc_midi, midi);
-    //             xt_atomic_store_f32(&p->gui_osc_phase, voc->unison.phases[0]);
+    //             xatomic_store_f32(&p->gui_osc_midi, midi);
+    //             xatomic_store_f32(&p->gui_osc_phase, voc->unison.phases[0]);
     //             break;
     //         }
     //     }
     // }
 #endif
 
-    RESTORE_DENORMALS
+    cparams_audio_end(p->params);
 
-    if (should_post_to_global && p->cplug_ctx->type != CPLUG_PLUGIN_IS_STANDALONE)
-    {
-        send_to_global_event_queue(GLOBAL_EVENT_DEQUEUE_MAIN, p);
-    }
+    RESTORE_DENORMALS
 
     LINKED_ARENA_LEAK_DETECT_END(p->audio_arena);
 }

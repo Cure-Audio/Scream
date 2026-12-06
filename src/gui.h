@@ -82,6 +82,7 @@ typedef struct IconMap
     unsigned char* buffer;
     sg_image       img;
     sg_view        view;
+    sg_buffer      staging;
 
     bool dirty;
 

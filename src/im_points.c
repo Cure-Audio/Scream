@@ -233,6 +233,11 @@ void _imp_drag_and_draw(
 {
     xassert(selected_shape >= 0 && selected_shape < IMP_SHAPE_COUNT);
 
+    // Refuse the whole edit rather than stop halfway: the inserts below depend on each other's indexes.
+    // len(points) is len(main_points) + 1
+    if (xarr_len(imp->points) - 1 + IMP_MAX_POINTS_PER_EDIT > IMP_MAX_POINTS)
+        return;
+
     imp->selection_start.u64 = 0;
     imp->selection_end.u64   = 0;
     imp_clear_selection(imp);
@@ -946,7 +951,7 @@ void imp_handle_grid_events(
             imp->area_last_click_pos.x = im->pos_mouse_down.x;
             imp->area_last_click_pos.y = im->pos_mouse_down.y;
         }
-        else if (im->left_click_counter >= 2 && !shift_key_down)
+        else if (im->left_click_counter >= 2 && !shift_key_down && (xarr_len(imp->points) - 1) < IMP_MAX_POINTS)
         {
             // add point
             imgui_pt mouse_down = im->pos_mouse_down;
@@ -1202,13 +1207,14 @@ void imp_draw(IMPointsFrameContext* fstate)
     }
 }
 
-void imp_sync_main_points(IMPointsData* imp, const xvec3f* ap)
+void imp_sync_main_points(IMPointsData* imp, const xvec3f* src_points, uint32_t src_count)
 {
     if (!imp->main_points_valid)
     {
         imp->main_points_valid = !imp->main_points_valid;
-        _Static_assert(sizeof(*imp->main_points) == sizeof(*ap), "");
-        xarr_copy(ap, imp->main_points);
+        xassert(src_count <= IMP_MAX_POINTS);
+        xarr_setlen(imp->main_points, src_count);
+        memcpy(imp->main_points, src_points, sizeof(*imp->main_points) * src_count);
         imp->points_valid = false;
     }
 }
@@ -1220,8 +1226,8 @@ void imp_run(
     int                   num_grid_y,
     IMPShapeType          current_shape,
 
-    xvec3f**       p_audio_points,
-    xt_spinlock_t* p_lock)
+    const xvec3f* src_points,
+    uint32_t      src_count)
 {
     IMPointsData*  imp = fstate->imp;
     imgui_context* im  = fstate->im;
@@ -1246,7 +1252,7 @@ void imp_run(
         imp_clear_selection(imp);
 
     fstate->did_reload = imp->main_points_valid == false;
-    imp_sync_main_points(imp, *p_audio_points);
+    imp_sync_main_points(imp, src_points, src_count);
 
     if (!imp->points_valid)
     {
@@ -1465,28 +1471,6 @@ void imp_run(
         }
     }
 
-    if (fstate->should_update_audio_points_with_main_points)
-    {
-        xvec3f* old_array  = NULL;
-        size_t  num_points = xarr_len(imp->main_points);
-
-        // !!!
-        {
-            if (p_lock)
-                xt_spinlock_lock(p_lock);
-
-            old_array = xt_atomic_exchange_ptr((xt_atomic_ptr_t*)p_audio_points, imp->main_points);
-
-            if (p_lock)
-                xt_spinlock_unlock(p_lock);
-        }
-
-        // Deep copy
-        xarr_setlen(old_array, num_points);
-        memcpy(old_array, *p_audio_points, sizeof(*old_array) * num_points);
-
-        imp->main_points = old_array;
-    }
 }
 
 void imp_render_y_values(const IMPointsData* imp, float* buffer, size_t bufferlen, float y_range_min, float y_range_max)

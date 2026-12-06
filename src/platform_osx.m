@@ -3,7 +3,6 @@
 #define XHL_MATHS_IMPL
 #define XHL_THREAD_IMPL
 #define XHL_TIME_IMPL
-#define XHL_STRING_IMPL
 #define XHL_SYSTEM_IMPL
 
 #ifndef NDEBUG

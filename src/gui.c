@@ -113,9 +113,9 @@ sg_image make_icon_mipmaps(const sg_image_desc* desc_)
 
     int target_max_mipmap_levels = desc.num_mipmaps;
     if (target_max_mipmap_levels <= 0)
-        target_max_mipmap_levels = SG_MAX_MIPMAPS;
-    if (target_max_mipmap_levels > SG_MAX_MIPMAPS)
-        target_max_mipmap_levels = SG_MAX_MIPMAPS;
+        target_max_mipmap_levels = 16;
+    if (target_max_mipmap_levels > 16)
+        target_max_mipmap_levels = 16;
 
     int max_mipmap_levels;
     for (max_mipmap_levels = 1; max_mipmap_levels < target_max_mipmap_levels; ++max_mipmap_levels)
@@ -129,9 +129,13 @@ sg_image make_icon_mipmaps(const sg_image_desc* desc_)
         total_size += (w * h * num_channels);
     }
 
-    unsigned char* big_target = XVG_MALLOC(total_size);
-    unsigned char* target     = big_target;
+    // sokol now takes all mips as one tightly packed blob. Level 0 goes first
+    size_t         level0_size = desc.data.size;
+    unsigned char* big_target  = XVG_MALLOC(level0_size + total_size);
     XVG_ASSERT(big_target);
+    memcpy(big_target, desc.data.ptr, level0_size);
+    unsigned char* target   = big_target + level0_size;
+    unsigned char* prev_src = big_target;
 
     int target_width  = desc.width;
     int target_height = desc.height;
@@ -139,9 +143,7 @@ sg_image make_icon_mipmaps(const sg_image_desc* desc_)
 
     for (int level = 1; level < max_mipmap_levels; ++level)
     {
-        unsigned char* src = (unsigned char*)desc.data.mip_levels[level - 1].ptr;
-        if (!src)
-            break;
+        unsigned char* src = prev_src;
 
         int src_w      = target_width;
         int src_h      = target_height;
@@ -218,12 +220,12 @@ sg_image make_icon_mipmaps(const sg_image_desc* desc_)
             src += (src_w * src_h * num_channels);
             dst += (target_width * target_height * num_channels);
         }
-        desc.data.mip_levels[level].ptr   = target;
-        desc.data.mip_levels[level].size  = img_size;
-        target                           += img_size;
-        desc.num_mipmaps                  = level + 1;
+        prev_src          = target;
+        target           += img_size;
+        desc.num_mipmaps  = level + 1;
     }
     XVG_ASSERT(desc.num_mipmaps == max_mipmap_levels);
+    desc.data = (sg_range){.ptr = big_target, .size = (size_t)(target - big_target)};
 
     sg_image img = sg_make_image(&desc);
     XVG_FREE(big_target);
@@ -265,19 +267,24 @@ void icons_init_size(IconMap* m, int size)
     {
         sg_destroy_view(m->view);
         sg_destroy_image(m->img);
+        sg_destroy_buffer(m->staging);
         xfree(m->buffer);
 
         m->width  = size;
         m->height = size;
         m->buffer = xmalloc(m->width * m->height * 4);
 
-        m->img  = sg_make_image(&(sg_image_desc){
-             .width                = m->width,
-             .height               = m->height,
-             .pixel_format         = SG_PIXELFORMAT_RGBA8,
-             .usage.dynamic_update = true,
+        m->img     = sg_make_image(&(sg_image_desc){
+                .width          = m->width,
+                .height         = m->height,
+                .pixel_format   = SG_PIXELFORMAT_RGBA8,
+                .usage.copy_dst = true,
         });
-        m->view = sg_make_view(&(sg_view_desc){.texture = m->img});
+        m->view    = sg_make_view(&(sg_view_desc){.texture = m->img});
+        m->staging = sg_make_buffer(&(sg_buffer_desc){
+            .usage = {.staging_buffer = true, .write_transient = true, .copy_src = true},
+            .size  = m->width * m->height * 4,
+        });
     }
 
     // Reset icons
@@ -341,14 +348,17 @@ void icons_end_frame(IconMap* m)
 {
     if (m->dirty)
     {
-        m->dirty                        = false;
-        size_t              update_size = m->width * m->height * 4;
-        const sg_image_data data        = {
-                   .mip_levels[0] = {
-                       .ptr  = m->buffer,
-                       .size = update_size,
-            }};
-        sg_update_image(m->img, &data);
+        m->dirty           = false;
+        size_t update_size = m->width * m->height * 4;
+        // Images can only be updated persistently by copying from a staging buffer. Must happen outside a pass
+        sg_write_buffer_transient(&(sg_write_buffer_desc){
+            .src.data   = {.ptr = m->buffer, .size = update_size},
+            .dst.buffer = m->staging,
+        });
+        sg_copy_buffer_to_image(&(sg_copy_buffer_to_image_desc){
+            .src.buffer = m->staging,
+            .dst.image  = m->img,
+        });
     }
 }
 
@@ -396,7 +406,11 @@ void* pw_create_gui(void* _plugin, void* _pw)
     gui->tooltip.settings.colour_text   = 0x5D636Aff;
     gui->tooltip.settings.colour_bg     = 0xD4D7DEff;
 
-    xvg_init(&gui->xvg);
+#ifdef _WIN32
+    xvg_init(&gui->xvg, XVG_TEXT_RASTER_RGB);
+#else
+    xvg_init(&gui->xvg, XVG_TEXT_RASTER_GREY);
+#endif
     gui->_xvg_bg0 = xvg_command_list_create(&gui->xvg);
     gui->_xvg_bg1 = xvg_command_list_create(&gui->xvg);
     gui->xvg_anim = xvg_command_list_create(&gui->xvg);
@@ -772,7 +786,7 @@ bool pw_event(const PWEvent* event)
 double handle_param_events(GUI* gui, ParamID param_id, uint32_t events, float drag_range_px)
 {
     imgui_context* im      = &gui->imgui;
-    double         value_d = main_get_param(gui->plugin, param_id);
+    double         value_d = cparams_get(gui->plugin->params, param_id);
     float          value_f = value_d;
 
     if (events & IMGUI_EVENT_MOUSE_ENTER)
@@ -791,14 +805,14 @@ double handle_param_events(GUI* gui, ParamID param_id, uint32_t events, float dr
 
     if (events & (IMGUI_EVENT_DRAG_BEGIN | IMGUI_EVENT_TOUCHPAD_BEGIN))
     {
-        param_change_begin(gui->plugin, param_id);
+        cparams_gui_begin(gui->plugin->params, param_id);
     }
     if (events & IMGUI_EVENT_DRAG_MOVE)
     {
         float next_value = value_f;
         imgui_drag_value(im, &next_value, 0, 1, drag_range_px, IMGUI_DRAG_VERTICAL);
         value_d = value_f = next_value;
-        param_change_update(gui->plugin, param_id, value_d);
+        param_set(gui->plugin, param_id, value_d);
     }
     if (events & IMGUI_EVENT_TOUCHPAD_MOVE)
     {
@@ -814,11 +828,11 @@ double handle_param_events(GUI* gui, ParamID param_id, uint32_t events, float dr
 
         bool changed = value_f != next_value;
         value_d = value_f = next_value;
-        param_change_update(gui->plugin, param_id, value_d);
+        param_set(gui->plugin, param_id, value_d);
     }
     if (events & (IMGUI_EVENT_DRAG_END | IMGUI_EVENT_TOUCHPAD_END))
     {
-        param_change_end(gui->plugin, param_id);
+        cparams_gui_end(gui->plugin->params, param_id);
     }
     if (events & IMGUI_EVENT_MOUSE_WHEEL)
     {
@@ -916,8 +930,8 @@ int thread_run_hyperlink(void* data)
 void open_hyperlink(const char* url)
 {
     // non blocking
-    xt_thread_ptr_t thread = xthread_create(thread_run_hyperlink, (void*)url, XTHREAD_STACK_SIZE_DEFAULT);
-    xthread_detach(thread); // auto-destroy resources when thread ends
+    xt_thread_ptr_t thread = xt_thread_create(thread_run_hyperlink, (void*)url, XTHREAD_STACK_SIZE_DEFAULT);
+    xt_thread_detach(thread); // auto-destroy resources when thread ends
 }
 
 void draw_checkbox(XVGCommandList* xvg, float width, float cy, float r, float scale, bool on)
@@ -1099,11 +1113,9 @@ void pw_tick(void* _gui)
     gui->frame_counter++;
 
     {
-        uint32_t head = xt_atomic_load_u32(&p->queue_main_head) & EVENT_QUEUE_MASK;
-        uint32_t tail = p->queue_main_tail;
-        if (head != tail)
+        // Flush any parameter updates
+        if (main_param_events(p))
             gui->imgui.num_duplicate_backbuffers = 0;
-        main_dequeue_events(p);
     }
 
     bool click_curelogo = false;
@@ -1258,16 +1270,16 @@ void pw_tick(void* _gui)
                 sg_destroy_buffer(gui->lfo_playhead_trail_obj);
 
             gui->lfo_ybuffer_obj         = sg_make_buffer(&(sg_buffer_desc){
-                        .usage.storage_buffer = true,
-                        .usage.stream_update  = true,
-                        .size                 = lfo_buffer_cap * sizeof(*gui->lfo_ybuffer),
-                        .label                = XVG_LABEL("lfo_ybuffer"),
+                        .usage.storage_buffer  = true,
+                        .usage.write_transient = true,
+                        .size                  = lfo_buffer_cap * sizeof(*gui->lfo_ybuffer),
+                        .label                 = XVG_LABEL("lfo_ybuffer"),
             });
             gui->lfo_playhead_trail_obj  = sg_make_buffer(&(sg_buffer_desc){
-                 .usage.storage_buffer = true,
-                 .usage.stream_update  = true,
-                 .size                 = lfo_buffer_cap * sizeof(*gui->lfo_playhead_trail),
-                 .label                = XVG_LABEL("lfo_playhead_trail"),
+                 .usage.storage_buffer  = true,
+                 .usage.write_transient = true,
+                 .size                  = lfo_buffer_cap * sizeof(*gui->lfo_playhead_trail),
+                 .label                 = XVG_LABEL("lfo_playhead_trail"),
             });
             gui->lfo_ybuffer_view        = sg_make_view(&(sg_view_desc){.storage_buffer = gui->lfo_ybuffer_obj});
             gui->lfo_playhead_trail_view = sg_make_view(&(sg_view_desc){.storage_buffer = gui->lfo_playhead_trail_obj});
@@ -1344,6 +1356,8 @@ void pw_tick(void* _gui)
             .attachments.colors[0] = gui->bg_framebuffer.img_colview,
             .action = {.colors[0] = {.load_action = SG_LOADACTION_CLEAR, .clear_value = {0.0f, 0.0f, 0.0f, 1.0}}},
             .label  = XVG_LABEL("swapchain-pass-begin")},
+        lm->width,
+        lm->height,
         XVG_LABEL("swapchain-pass-begin"));
 
     xvg_command_begin_pass(
@@ -1352,6 +1366,8 @@ void pw_tick(void* _gui)
             .swapchain = gui->swapchain,
             .action    = {.colors[0] = {.load_action = SG_LOADACTION_CLEAR, .clear_value = {0.0f, 0.0f, 0.0f, 1.0}}},
             .label     = XVG_LABEL("swapchain-pass-begin")},
+        lm->width,
+        lm->height,
         XVG_LABEL("swapchain-pass-begin"));
 
 // Synth HUD
@@ -1454,7 +1470,7 @@ void pw_tick(void* _gui)
 
         extern int param_value_to_string(ParamID paramId, char* buf, size_t bufsize, double value);
 
-        double value = main_get_param(p, PARAM_OUTPUT_GAIN);
+        double value = cparams_get(p->params, PARAM_OUTPUT_GAIN);
         char   label[16];
         int    label_len = param_value_to_string(PARAM_OUTPUT_GAIN, label, sizeof(label), value);
 
@@ -1529,7 +1545,7 @@ void pw_tick(void* _gui)
                     pw_get_keyboard_focus(gui->pw);
 
                     char   text[24];
-                    double value = main_get_param(gui->plugin, param_id);
+                    double value = cparams_get(gui->plugin->params, param_id);
                     cplug_parameterValueToString(gui->plugin, param_id, text, sizeof(text), value);
 
                     ted_activate(&gui->texteditor, &theme, dimensions, &pos, text);
@@ -1544,7 +1560,7 @@ void pw_tick(void* _gui)
             else
             {
                 char   label[24];
-                double value = main_get_param(p, param_id);
+                double value = cparams_get(p->params, param_id);
                 cplug_parameterValueToString(p, param_id, label, sizeof(label), value);
 
                 xvg_draw_text(xvg, param_cx, lm->cy_param_value, label, NULL, fsize, XVG_ALIGN_CC, C_TEXT_LIGHT_BG);
@@ -1914,7 +1930,7 @@ void pw_tick(void* _gui)
                     }
 
                     xvec2f peaks;
-                    peaks.u64 = xt_atomic_load_u64(&p->gui_input_peak_gain);
+                    peaks.u64 = xatomic_load_u64(&p->gui_input_peak_gain);
 
                     // Value icon
                     {
@@ -2216,8 +2232,8 @@ void pw_tick(void* _gui)
     //         // plot_peak_detection(nvg, lm->width, gui_height);
     //         // plot_peak_distortion(nvg, im, lm->width, gui_height);
     //         // plot_peak_upwards_compression(nvg, im, lm->width, gui_height);
-    //         float midi  = xt_atomic_load_f32(&p->gui_osc_midi);
-    //         float phase = xt_atomic_load_f32(&p->gui_osc_phase);
+    //         float midi  = xatomic_load_f32(&p->gui_osc_midi);
+    //         float phase = xatomic_load_f32(&p->gui_osc_phase);
     //         plot_oscilloscope(nvg, lm->width - 230, 10, 220, 180, p->sample_rate, midi, phase);
 
     //         imgui_rect  rect   = {lm->width - 220, 10, lm->width - 60, 25};
@@ -2562,9 +2578,9 @@ void pw_tick(void* _gui)
     bool bg_match = do_bg_command_lists_match(gui);
     if (!bg_match) // redraw the background
     {
-        xvg_command_list_end_frame(bg, lm->width, lm->height);
+        xvg_command_list_end_frame(bg);
     }
-    xvg_command_list_end_frame(xvg, lm->width, lm->height);
+    xvg_command_list_end_frame(xvg);
 
     sg_commit();
     resources_end_frame(&gui->resource_manager, &gui->xvg);

@@ -15,7 +15,7 @@ const ResourceID RID_LFO_GRID_AREA = {.u32_1 = 'grid', .u32_2 = 'area'};
 static inline int main_get_lfo_pattern_idx(Plugin* p)
 {
     int    lfo_idx  = p->selected_lfo_idx;
-    double v        = main_get_param(p, PARAM_PATTERN_LFO_1 + lfo_idx);
+    double v        = cparams_get(p->params, PARAM_PATTERN_LFO_1 + lfo_idx);
     v              *= NUM_LFO_PATTERNS - 1;
     return xm_droundi(v);
 }
@@ -114,8 +114,8 @@ void do_lfo_shaders(void* uptr)
             .buffer_len   = len,
         };
 
-        sg_update_buffer(gui->lfo_ybuffer_obj, &range_ybuf);
-        sg_update_buffer(gui->lfo_playhead_trail_obj, &range_playhead);
+        sg_write_buffer_transient(&(sg_write_buffer_desc){.src.data = range_ybuf, .dst.buffer = gui->lfo_ybuffer_obj});
+        sg_write_buffer_transient(&(sg_write_buffer_desc){.src.data = range_playhead, .dst.buffer = gui->lfo_playhead_trail_obj});
 
         sg_apply_pipeline(pip);
         sg_apply_bindings(&bind);
@@ -485,7 +485,7 @@ void draw_lfo_section(GUI* gui)
             param_set(p, param_id, (double)is_ms);
         }
 
-        bool is_ms        = main_get_param(p, param_id) >= 0.5f;
+        bool is_ms        = cparams_get(p->params, param_id) >= 0.5f;
         int  selected_idx = is_ms ? 1 : 0;
 
         for (int i = 0; i < 2; i++)
@@ -615,7 +615,7 @@ void draw_lfo_section(GUI* gui)
         // Find rate type
         {
             ParamID rate_type_id = PARAM_RATE_TYPE_LFO_1 + lfo_idx;
-            double  rate_type_d  = main_get_param(p, rate_type_id);
+            double  rate_type_d  = cparams_get(p->params, rate_type_id);
 
             is_sync = rate_type_d < 0.5;
         }
@@ -625,7 +625,7 @@ void draw_lfo_section(GUI* gui)
             param_id = PARAM_SEC_RATE_LFO_1 + lfo_idx;
 
         xassert(param_id);
-        double val = main_get_param(p, param_id);
+        double val = cparams_get(p->params, param_id);
 
         unsigned events = imgui_get_events_rect(im, 'rate', &sl_rate);
         if (events & IMGUI_EVENT_MOUSE_ENTER)
@@ -651,7 +651,7 @@ void draw_lfo_section(GUI* gui)
                 last_drag_val = (float)val;
                 if (!is_sync)
                     last_drag_val = 1 - last_drag_val;
-                param_change_begin(p, param_id);
+                cparams_gui_begin(p->params, param_id);
             }
             double range_min, range_max;
             cplug_getParameterRange(p, param_id, &range_min, &range_max);
@@ -678,11 +678,11 @@ void draw_lfo_section(GUI* gui)
             }
             else
                 val = 1.0 - last_drag_val; // invert
-            param_change_update(p, param_id, val);
+            param_set(p, param_id, val);
             val += 0;
         }
         if (events & (IMGUI_EVENT_DRAG_END | IMGUI_EVENT_TOUCHPAD_END))
-            param_change_end(p, param_id);
+            cparams_gui_end(p->params, param_id);
 
         if (events & IMGUI_EVENT_MOUSE_WHEEL)
         {
@@ -833,7 +833,7 @@ void draw_lfo_section(GUI* gui)
         float pattern_cx = 0.5f * (btn_pattern.x + btn_pattern.r);
         float pattern_cy = 0.5f * (btn_pattern.y + btn_pattern.b);
 
-        float value_f = (float)main_get_param(p, param_id);
+        float value_f = (float)cparams_get(p->params, param_id);
 
         float next_value = value_f;
 
@@ -846,7 +846,7 @@ void draw_lfo_section(GUI* gui)
         if (changed)
         {
             value_f = next_value;
-            param_change_update(p, param_id, value_f);
+            param_set(p, param_id, value_f);
             imp->main_points_valid                       = false;
             fstate.should_update_main_points_with_points = true;
             should_clear_lfo_trail                       = true;
@@ -907,6 +907,7 @@ void draw_lfo_section(GUI* gui)
     const enum IMPShapeType current_shape = p->lfo_shape_idx;
 
     const imgui_rect selection_area = {lm->content_x + 16, grid_y - 32, lm->content_r - 16, grid_b + 24};
+    LFOPattern*      pattern        = &p->lfos[lfo_idx].patterns[pattern_idx];
 
     imp_run(
         &fstate,
@@ -915,8 +916,20 @@ void draw_lfo_section(GUI* gui)
         num_grid_y,
         current_shape,
 
-        &p->lfos[lfo_idx].points[pattern_idx],
-        &p->lfos[lfo_idx].spinlocks[pattern_idx]);
+        pattern->main.points,
+        pattern->main.count);
+
+    if (fstate.should_update_audio_points_with_main_points)
+    {
+        const uint32_t count = xarr_len(imp->main_points);
+        xassert(count <= IMP_MAX_POINTS);
+        if (count <= IMP_MAX_POINTS)
+        {
+            pattern->main.count = count;
+            memcpy(pattern->main.points, imp->main_points, sizeof(*imp->main_points) * count);
+            lfo_pattern_publish(pattern);
+        }
+    }
 
     float playhead = (float)p->lfos[lfo_idx].phase;
     playhead       = fmodf(playhead, pattern_length);
@@ -924,7 +937,7 @@ void draw_lfo_section(GUI* gui)
     lm->last_lfo_playhead    = lm->current_lfo_playhead;
     lm->current_lfo_playhead = playhead;
 
-    bool       retrigger_flag = xt_atomic_exchange_u8(&p->gui_retrig_flag, 0);
+    bool       retrigger_flag = xatomic_exchange_u8(&p->gui_retrig_flag, 0);
     const bool has_resized =
         !!(im->frame.events & ((1 << PW_EVENT_RESIZE_UPDATE) | (1 << PW_EVENT_CONTENT_SCALE_FACTOR_CHANGED)));
 
@@ -1022,12 +1035,12 @@ void draw_lfo_section(GUI* gui)
         // }
 
         ParamID rate_type_param_id = PARAM_RATE_TYPE_LFO_1 + lfo_idx;
-        bool    is_ms              = main_get_param(p, rate_type_param_id) >= 0.5;
+        bool    is_ms              = cparams_get(p->params, rate_type_param_id) >= 0.5;
 
         if (is_ms)
         {
             ParamID sec_param_id = PARAM_SEC_RATE_LFO_1 + lfo_idx;
-            double  sec          = main_get_param(p, sec_param_id);
+            double  sec          = cparams_get(p->params, sec_param_id);
 
             extern double denormalise_sec(double v);
             sec = denormalise_sec(sec);
@@ -1080,7 +1093,7 @@ void draw_lfo_section(GUI* gui)
             int          num_labels = 0;
 
             ParamID sync_param_id = PARAM_SYNC_RATE_LFO_1 + lfo_idx;
-            LFORate sync_type     = (int)main_get_param(p, sync_param_id);
+            LFORate sync_type     = (int)cparams_get(p->params, sync_param_id);
             switch (sync_type)
             {
             case LFO_RATE_4_BARS:

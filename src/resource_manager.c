@@ -264,9 +264,8 @@ void resources_end_frame(ResourceManager* rm, XVG* xvg)
 
 void resources_init(ResourceManager* rm, size_t init_size)
 {
-    rm->list_a.arena = linked_arena_create_ex(0, init_size);
-    void* hint       = linked_arena_make_hint(rm->list_a.arena);
-    rm->list_b.arena = linked_arena_create_ex(hint, init_size);
+    rm->list_a.arena = linked_arena_create(init_size);
+    rm->list_b.arena = linked_arena_create(init_size);
     rm->list_current = &rm->list_a;
 }
 

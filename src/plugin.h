@@ -13,6 +13,10 @@
 #include "im_points.h"
 #include "libs/ADAA.h"
 
+// Only 14 params. Every file that includes parameters.h must agree on this, so it's only included here
+#define CPARAMS_MAX_PARAMS 64
+#include <cplug_extensions/parameters.h>
+
 typedef enum ParamID
 {
     PARAM_CUTOFF,
@@ -81,12 +85,6 @@ enum
     EVENT_QUEUE_MASK = 255,
 };
 
-typedef enum EventType
-{
-    EVENT_SET_PARAMETER = 16,
-    EVENT_SET_PARAMETER_NOTIFYING_HOST,
-} EventType;
-
 typedef enum LFOLoopType
 {
     // Not retrig behaviour. Phase wraps when it reaches 100%
@@ -142,19 +140,37 @@ static const char* LFO_RATE_NAMES[] = {
 };
 _Static_assert(ARRLEN(LFO_RATE_NAMES) == LFO_RATE_COUNT, "");
 
+// NOTE: the GUI will display a point on the right edge. This does not represent the final point in this array. We
+// calculate that point at runtime based off of the first point
+typedef struct LFOPoints
+{
+    uint32_t count;
+    // x: 0-pattern_length, in beat time
+    // y: 0-1
+    // skew: 0-1, default 0.5
+    xvec3f points[IMP_MAX_POINTS];
+} LFOPoints;
+
+typedef struct LFOPattern
+{
+    LFOPoints main; // [main]
+    LFOPoints slots[3];
+
+    xatomic_u32 middle;
+    uint32_t    back;  // [main]
+    uint32_t    front; // [audio]
+} LFOPattern;
+
+// [Main] Sets up the slots, and publishes `main`
+void lfo_pattern_init(LFOPattern* pat);
+// [Main] Sends `main` to audio
+void lfo_pattern_publish(LFOPattern* pat);
+// [Audio] The newest points main has published. Valid until the next call
+const LFOPoints* lfo_pattern_read(LFOPattern* pat);
+
 typedef struct LFO
 {
-    xt_spinlock_t spinlocks[NUM_LFO_PATTERNS];
-
-    // struct
-    // {
-    //     float x;    // 0-pattern_length. Values are in beat time
-    //     float y;    // 0,1
-    //     float skew; // 0,1, default 0.5
-    // } points;
-    // NOTE: the GUI will display a point on the right edge. This does not represent the final point in this array. We
-    // calculate that point at runtime based off of the first point in these arrays
-    xvec3f* points[NUM_LFO_PATTERNS];
+    LFOPattern patterns[NUM_LFO_PATTERNS];
 
     double phase;
 
@@ -186,13 +202,12 @@ typedef struct Plugin
     xvec2f            last_lfo_amount;
 
     // two floats, stored as a u64
-    xt_atomic_uint64_t gui_input_peak_gain;
+    xatomic_u64 gui_input_peak_gain;
 
     xvec2f _gui_input_last_peak;
     int    _gui_input_read_count[2];
 
-    double main_params[PARAM_COUNT];
-    double audio_params[PARAM_COUNT];
+    CParams* params;
 
     // Plugin data
     double   sample_rate;
@@ -201,8 +216,8 @@ typedef struct Plugin
     bool   playhead_was_playing;
     double last_playhead_beats;
 
-    float             retrig_detection;
-    xt_atomic_uint8_t gui_retrig_flag;
+    float      retrig_detection;
+    xatomic_u8 gui_retrig_flag;
 
     LFO lfos[2];
 
@@ -238,47 +253,29 @@ typedef struct Plugin
 
     // Event stuff
 
-    // SPSC queue
+    // GUI -> audio. SPSC queue. MIDI only: parameters go through p->params
     cplug_atomic_i32 queue_audio_head;
     cplug_atomic_i32 queue_audio_tail;
     union CplugEvent queue_audio_events[EVENT_QUEUE_SIZE];
-
-    // MPSC queue
-    union
-    {
-        void*         _queue_main_spinlock_aligner;
-        xt_spinlock_t queue_main_spinlock;
-    };
-    xt_atomic_uint32_t queue_main_head;
-    uint32_t           queue_main_tail;
-    union CplugEvent   queue_main_events[EVENT_QUEUE_SIZE];
 } Plugin;
 
-enum GlobalEvent
-{
-    GLOBAL_EVENT_DEQUEUE_MAIN,
-};
-// [Any thread] Post enum to MPSC queue.
-void send_to_global_event_queue(enum GlobalEvent, void*);
-// [Main thread]
+// [Main thread] Live instances, so the platform timer can pump each one's parameter events
+void plugin_register(Plugin* p);
+void plugin_unregister(Plugin* p);
+// [Main thread] Called by the platform timer
 void dequeue_global_events();
-void main_dequeue_events(Plugin* p);
+// [Main thread] Tells the host about GUI edits and loads, and passes every changed param to the GUI.
+// Returns true if any param changed
+bool main_param_events(Plugin* p);
 
 bool is_main_thread();
 
 // [Main thread]
 void send_to_audio_event_queue(Plugin* p, const CplugEvent* event);
-// [Any thread]
-void send_to_main_event_queue(Plugin* p, const CplugEvent event);
 
-// [Main thread]
-void param_change_begin(Plugin* p, ParamID id);
-void param_change_end(Plugin* p, ParamID id);
-void param_change_update(Plugin* p, ParamID id, double value);
-// Calls begin > update > end
+// [Main thread] Clamps to the param's range. Inside a gesture (cparams_gui_begin/end) it's part of that gesture,
+// otherwise it's a one-off edit
 void param_set(Plugin* p, ParamID id, double value);
-// [main thread]
-double main_get_param(Plugin* p, ParamID id);
 
 typedef xvecu  plugin_version;
 plugin_version parse_plugin_version(const char* version_string);

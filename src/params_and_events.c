@@ -15,67 +15,68 @@ bool my_strcmpi(const char* a, const char* ext)
 }
 #endif
 
-struct
+// Implementation of the parameter store. Its asserts are logged in debug builds, never fatal
+#define CPARAMS_ASSERT(cond) CPLUG_LOG_ASSERT(cond)
+#define CPLUG_PARAMETERS_IMPL
+#include <cplug_extensions/parameters.h>
+
+// Main thread only
+static Plugin** g_plugins = NULL;
+
+void plugin_register(Plugin* p)
 {
-    union
+    CPLUG_LOG_ASSERT(is_main_thread());
+    xarr_push(g_plugins, p);
+}
+
+void plugin_unregister(Plugin* p)
+{
+    CPLUG_LOG_ASSERT(is_main_thread());
+    size_t n = xarr_len(g_plugins);
+    for (size_t i = 0; i < n; i++)
     {
-        void*         _lock_aligner;
-        xt_spinlock_t lock;
-    };
-    xt_atomic_uint32_t head;
-    unsigned           tail;
-    size_t             events[EVENT_QUEUE_SIZE];
-} g_event_queue = {0};
+        if (g_plugins[i] == p)
+        {
+            g_plugins[i] = g_plugins[n - 1];
+            xarr_header(g_plugins)->length--;
+            break;
+        }
+    }
+    if (xarr_len(g_plugins) == 0)
+    {
+        xarr_free(g_plugins);
+        g_plugins = NULL;
+    }
+}
 
 void dequeue_global_events()
 {
     if (!is_main_thread())
     {
         log_error("[WARNING] Called dequeue_global_events off of the main thread");
+        return;
     }
-    CPLUG_LOG_ASSERT(is_main_thread());
-    unsigned head = xt_atomic_load_u32(&g_event_queue.head);
-    while (g_event_queue.tail != head)
-    {
-        size_t compressed = g_event_queue.events[g_event_queue.tail];
-
-        enum GlobalEvent type = (enum GlobalEvent)(compressed & 0xff);
-        void*            ptr  = (void*)(compressed >> 8);
-        CPLUG_LOG_ASSERT(ptr != NULL);
-        if (ptr)
-        {
-            switch (type)
-            {
-            case GLOBAL_EVENT_DEQUEUE_MAIN:
-                main_dequeue_events((Plugin*)ptr);
-                break;
-            default:
-                xassert(false);
-                log_error("[WARNING] Unhanled global event: %u", type);
-                break;
-            }
-        }
-
-        g_event_queue.tail++;
-        g_event_queue.tail &= EVENT_QUEUE_MASK;
-
-        head = xt_atomic_load_u32(&g_event_queue.head) & EVENT_QUEUE_MASK;
-    }
+    for (size_t i = 0; i < xarr_len(g_plugins); i++)
+        main_param_events(g_plugins[i]);
 }
 
-void send_to_global_event_queue(enum GlobalEvent type, void* ptr)
+bool main_param_events(Plugin* p)
 {
-    // NOTE: x86 64 processors use a 48 bit address space. New ARMv8.2 chips use 52 bits.
-    // This gives us a max of 12 bits to reliably play with. We'll only use 8
-    size_t compressed = (size_t)type | ((size_t)ptr << 8ULL);
-    xt_spinlock_lock(&g_event_queue.lock);
+    CPLUG_LOG_ASSERT(is_main_thread());
+    cparams_main_events_begin(p->params, p->cplug_ctx);
 
-    unsigned head              = xt_atomic_load_u32(&g_event_queue.head) & EVENT_QUEUE_MASK;
-    g_event_queue.events[head] = compressed;
-    xt_atomic_fetch_add_u32(&g_event_queue.head, 1);
-    xt_atomic_fetch_and_u32(&g_event_queue.head, EVENT_QUEUE_MASK);
-
-    xt_spinlock_unlock(&g_event_queue.lock);
+    bool     changed = false;
+    uint32_t idx     = 0;
+    while (cparams_main_events_next(p->params, &idx))
+    {
+        changed = true;
+        if (p->gui)
+        {
+            extern void gui_handle_param_change(void* gui, ParamID paramid);
+            gui_handle_param_change(p->gui, (ParamID)idx);
+        }
+    }
+    return changed;
 }
 
 void send_to_audio_event_queue(Plugin* plugin, const CplugEvent* event)
@@ -87,173 +88,21 @@ void send_to_audio_event_queue(Plugin* plugin, const CplugEvent* event)
     cplug_atomic_fetch_and_i32(&plugin->queue_audio_head, EVENT_QUEUE_MASK);
 }
 
-void send_to_main_event_queue(Plugin* p, const CplugEvent event)
+static double param_clamp(uint32_t idx, double value)
 {
-    xt_spinlock_lock(&p->queue_main_spinlock);
-
-    unsigned head              = xt_atomic_load_u32(&p->queue_main_head) & EVENT_QUEUE_MASK;
-    p->queue_main_events[head] = event;
-    xt_atomic_fetch_add_u32(&p->queue_main_head, 1);
-    xt_atomic_fetch_and_u32(&p->queue_main_head, EVENT_QUEUE_MASK);
-
-    xt_spinlock_unlock(&p->queue_main_spinlock);
-}
-
-void param_change_begin(Plugin* p, ParamID id)
-{
-    // println("%s %s", __FUNCTION__, PARAM_STR[id]);
-    CPLUG_LOG_ASSERT(is_main_thread());
-    CplugEvent e     = {0};
-    e.parameter.type = CPLUG_EVENT_PARAM_CHANGE_BEGIN;
-    e.parameter.id   = id;
-
-    if (p->cplug_ctx->type == CPLUG_PLUGIN_IS_CLAP)
-        send_to_audio_event_queue(p, &e);
-    else
-        p->cplug_ctx->sendParamEvent(p->cplug_ctx, &e);
-}
-
-void param_change_end(Plugin* p, ParamID id)
-{
-    // println("%s %s", __FUNCTION__, PARAM_STR[id]);
-    CPLUG_LOG_ASSERT(is_main_thread());
-    CplugEvent e     = {0};
-    e.parameter.type = CPLUG_EVENT_PARAM_CHANGE_END;
-    e.parameter.id   = id;
-    if (p->cplug_ctx->type == CPLUG_PLUGIN_IS_CLAP)
-        send_to_audio_event_queue(p, &e);
-    else
-        p->cplug_ctx->sendParamEvent(p->cplug_ctx, &e);
-}
-
-void param_change_update(Plugin* p, ParamID id, double value)
-{
-    // println("%s %s %f", __FUNCTION__, PARAM_STR[id], value);
-    CPLUG_LOG_ASSERT(is_main_thread());
-
-    double range_min, range_max;
-    cplug_getParameterRange(p, id, &range_min, &range_max);
-    value = xm_clampd(value, range_min, range_max);
-    if (value != p->main_params[id])
-    {
-        p->main_params[id] = value;
-
-        CplugEvent e;
-        e.parameter.type  = CPLUG_EVENT_PARAM_CHANGE_UPDATE;
-        e.parameter.id    = id;
-        e.parameter.value = value;
-
-        if (p->cplug_ctx->type == CPLUG_PLUGIN_IS_VST3 || p->cplug_ctx->type == CPLUG_PLUGIN_IS_AUV2)
-        {
-            p->cplug_ctx->sendParamEvent(p->cplug_ctx, &e);
-        }
-
-        if (p->cplug_ctx->type == CPLUG_PLUGIN_IS_CLAP || p->cplug_ctx->type == CPLUG_PLUGIN_IS_STANDALONE ||
-            p->cplug_ctx->type == CPLUG_PLUGIN_IS_AUV2)
-        {
-            if (p->cplug_ctx->type == CPLUG_PLUGIN_IS_STANDALONE || p->cplug_ctx->type == CPLUG_PLUGIN_IS_AUV2)
-                e.type = EVENT_SET_PARAMETER;
-            send_to_audio_event_queue(p, &e);
-        }
-    }
+    double range_min = 0, range_max = 1;
+    cplug_getParameterRange(NULL, cplug_getParameterID(NULL, idx), &range_min, &range_max);
+    return xm_clampd(value, range_min, range_max);
 }
 
 void param_set(Plugin* p, ParamID id, double value)
 {
-    // println("%s %s %f", __FUNCTION__, PARAM_STR[id], value);
-    double range_min = 0, range_max = 1;
-    cplug_getParameterRange(p, id, &range_min, &range_max);
-    value = xm_clampd(value, range_min, range_max);
-    if (p->main_params[id] != value)
-    {
-        param_change_begin(p, id);
-        param_change_update(p, id, value);
-        param_change_end(p, id);
-    }
-}
-
-void main_set_param(Plugin* p, ParamID id, double value)
-{
-    // println("%s %s %f", __FUNCTION__, PARAM_STR[id], value);
     CPLUG_LOG_ASSERT(is_main_thread());
     CPLUG_LOG_ASSERT_RETURN(id >= 0 && id < PARAM_COUNT, );
-    p->main_params[id] = value;
-}
-
-double main_get_param(Plugin* p, ParamID id)
-{
-    // println("%s %s", __FUNCTION__, PARAM_STR[id]);
-    CPLUG_LOG_ASSERT(is_main_thread());
-    CPLUG_LOG_ASSERT_RETURN(id >= 0 && id < PARAM_COUNT, 0);
-    return p->main_params[id];
-}
-
-void audio_set_param(Plugin* p, ParamID id, double value)
-{
-    // println("%s %s %f", __FUNCTION__, PARAM_STR[id], value);
-    CPLUG_LOG_ASSERT(!is_main_thread());
-    CPLUG_LOG_ASSERT_RETURN(id >= 0 && id < PARAM_COUNT, );
-    p->audio_params[id] = value;
-}
-
-void main_notify_host_param_change(Plugin* p, ParamID id, double value)
-{
-    CPLUG_LOG_ASSERT(is_main_thread());
-    CplugEvent event = {.parameter.id = id, .parameter.value = value};
-    if (p->cplug_ctx->type == CPLUG_PLUGIN_IS_CLAP)
-    {
-        event.type = EVENT_SET_PARAMETER_NOTIFYING_HOST;
-        send_to_audio_event_queue(p, &event);
-    }
-    else // Standalone, VST3, AUv2
-    {
-        event.type = CPLUG_EVENT_PARAM_CHANGE_BEGIN;
-        p->cplug_ctx->sendParamEvent(p->cplug_ctx, &event);
-
-        event.type = CPLUG_EVENT_PARAM_CHANGE_UPDATE;
-        p->cplug_ctx->sendParamEvent(p->cplug_ctx, &event);
-
-        event.type = CPLUG_EVENT_PARAM_CHANGE_END;
-        p->cplug_ctx->sendParamEvent(p->cplug_ctx, &event);
-    }
-}
-
-void main_dequeue_events(Plugin* p)
-{
-    CPLUG_LOG_ASSERT(is_main_thread());
-    uint32_t head = xt_atomic_load_u32(&p->queue_main_head) & EVENT_QUEUE_MASK;
-    uint32_t tail = p->queue_main_tail;
-
-    while (tail != head)
-    {
-        CplugEvent* event = &p->queue_main_events[tail];
-
-        switch (event->type)
-        {
-        case CPLUG_EVENT_PARAM_CHANGE_UPDATE:
-        case EVENT_SET_PARAMETER:
-        case EVENT_SET_PARAMETER_NOTIFYING_HOST:
-            main_set_param(p, event->parameter.id, event->parameter.value);
-            if (event->type == EVENT_SET_PARAMETER_NOTIFYING_HOST)
-                main_notify_host_param_change(p, event->parameter.id, event->parameter.value);
-
-            if (p->gui)
-            {
-                extern void gui_handle_param_change(void* gui, ParamID paramid);
-                gui_handle_param_change(p->gui, event->parameter.id);
-            }
-            break;
-
-        default:
-            xassert(false);
-            log_error("[MAIN] Unhandled event in main queue: %u", event->type);
-            break;
-        }
-
-        tail++;
-        tail &= EVENT_QUEUE_MASK;
-    }
-    p->queue_main_tail = tail;
+    value = param_clamp(id, value);
+    // Don't bother the host with edits that change nothing
+    if (value != cparams_get(p->params, id))
+        cparams_gui_set(p->params, id, value);
 }
 
 const double SEC_EXPONENT_MIN = -6.643856189774724; // log2(SEC_EXPONENT_MIN) == 10ms
@@ -528,66 +377,28 @@ double cplug_getDefaultParameterValue(void* _p, uint32_t paramId)
     return v;
 }
 
+// [Any thread]
 double cplug_getParameterValue(void* _p, uint32_t paramId)
 {
-    Plugin* p = _p;
-    double  value;
-    if (!param_id_is_valid(paramId)) // invalid paramId!
-    {
-        xassert(false);
-        value = 0;
-    }
-    else if (is_main_thread())
-    {
-        value = p->main_params[paramId];
-        // println("[main] %s %s %f", __FUNCTION__, PARAM_STR[paramId], value);
-    }
-    else
-    {
-        value = p->audio_params[paramId];
-        // println("[audio] %s %s %f", __FUNCTION__, PARAM_STR[paramId], value);
-    }
-
-    return value;
+    Plugin*    p     = _p;
+    uint32_t   idx   = 0;
+    const bool known = cparams_index_of(p->params, paramId, &idx);
+    CPLUG_LOG_ASSERT(known);
+    return known ? cparams_get(p->params, idx) : 0;
 }
-// [hopefully audio thread] VST3 & AU only
+
+// [Any thread] Host writes that aren't tied to a sample position. Ignored while the GUI is editing that param
 void cplug_setParameterValue(void* _p, uint32_t paramId, double value)
 {
-    Plugin* p = _p;
-
-    if (!param_id_is_valid(paramId)) // invalid paramId!
-    {
-        xassert(false);
+    Plugin*    p      = _p;
+    uint32_t   idx    = 0;
+    const bool known  = cparams_index_of(p->params, paramId, &idx);
+    const bool is_nan = value != value;
+    CPLUG_LOG_ASSERT(known);
+    if (!known || is_nan)
         return;
-    }
 
-    double pmin, pmax;
-    cplug_getParameterRange(_p, paramId, &pmin, &pmax);
-    value = xm_clampd(value, pmin, pmax);
-
-    const bool is_main = is_main_thread();
-    if (is_main)
-    {
-        // println("[main] %s %s %f", __FUNCTION__, PARAM_STR[paramId], value);
-        main_set_param(p, paramId, value);
-    }
-    else
-    {
-        // println("[audio] %s %s %f", __FUNCTION__, PARAM_STR[paramId], value);
-        audio_set_param(p, paramId, value);
-    }
-
-    if (p->cplug_ctx->type == CPLUG_PLUGIN_IS_AUV2)
-    {
-        CplugEvent e;
-        e.type            = EVENT_SET_PARAMETER;
-        e.parameter.id    = paramId;
-        e.parameter.value = value;
-        if (is_main)
-            send_to_audio_event_queue(p, &e);
-        else
-            send_to_main_event_queue(p, e);
-    }
+    cparams_host_set(p->params, idx, param_clamp(idx, value));
 }
 // VST3 only
 double cplug_denormaliseParameterValue(void* p, uint32_t paramId, double value)

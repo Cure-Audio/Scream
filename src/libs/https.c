@@ -65,7 +65,7 @@ XRequestCallbackResult https_cb(
 {
     struct https_response* res = user_ptr;
 
-    if (xt_atomic_load_u64(&res->flags) & FLAG_HTTPS_THREAD_CANCEL)
+    if (xatomic_load_u64(&res->flags) & FLAG_HTTPS_THREAD_CANCEL)
         return 1;
 
     if (size && data)
@@ -181,13 +181,13 @@ void https_post(https_response* res, const char* hostname, int port, const char*
 
 void https_cancel(https_response* res, xt_thread_ptr_t* thread)
 {
-    xassert(xthread_current() != *thread);
-    if (xt_atomic_load_u64(&res->flags) & FLAG_HTTPS_THREAD_RUNNING)
+    xassert(xt_thread_current() != *thread);
+    if (xatomic_load_u64(&res->flags) & FLAG_HTTPS_THREAD_RUNNING)
     {
-        xt_atomic_fetch_or_u64(&res->flags, FLAG_HTTPS_THREAD_CANCEL);
+        xatomic_fetch_or_u64(&res->flags, FLAG_HTTPS_THREAD_CANCEL);
 
-        xthread_join(*thread);
-        xthread_destroy(*thread);
+        xt_thread_join(*thread);
+        xt_thread_destroy(*thread);
         *thread = NULL;
     }
 }

@@ -78,7 +78,7 @@ void updates_init()
         return;
     xassert(g_updates_response.buffer == NULL);
 
-    g_updates_thread = xthread_create(check_updates_thread, NULL, 0);
+    g_updates_thread = xt_thread_create(check_updates_thread, NULL, 0);
 }
 
 // [main thread]

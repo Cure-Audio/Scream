@@ -3,7 +3,6 @@
 #define XHL_MATHS_IMPL
 #define XHL_THREAD_IMPL
 #define XHL_TIME_IMPL
-#define XHL_STRING_IMPL
 #define XHL_SYSTEM_IMPL
 
 #ifndef NDEBUG
@@ -39,7 +38,7 @@ void        TimerFunc(HWND unnamedParam1, UINT unnamedParam2, UINT_PTR unnamedPa
 
 void library_load_platform()
 {
-    int refcount = xt_atomic_fetch_add_i32(&g_platform_init_counter, 1);
+    int refcount = xatomic_fetch_add_i32(&g_platform_init_counter, 1);
     if (refcount == 0)
     {
         // https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-settimer
@@ -51,7 +50,7 @@ void library_unload_platform()
 {
     dequeue_global_events();
 
-    int refcount = xt_atomic_fetch_add_i32(&g_platform_init_counter, 1);
+    int refcount = xatomic_fetch_add_i32(&g_platform_init_counter, -1);
     if (refcount == 1)
     {
         if (g_timer != 0)

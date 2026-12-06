@@ -1,14 +1,19 @@
 #ifndef IM_POINTS_H
 #define IM_POINTS_H
 
+#include <xhl/array2.h>
 #include <xhl/thread.h>
 #include <xhl/vector.h>
-#include <xhl/array2.h>
 
 #include <imgui.h>
 
 enum
 {
+    // Hard cap on points (main_points). The GUI refuses edits that would go over it
+    IMP_MAX_POINTS = 512,
+    // Most points one edit can add (a cosine shape)
+    IMP_MAX_POINTS_PER_EDIT = 8,
+
     IMP_DEFAULT_SKEW_DRAG_RANGE           = 250,
     IMP_DEFAULT_POINT_DRAG_ERASE_DISTANCE = 24,
 };
@@ -180,14 +185,12 @@ void imp_run(
     int                   num_grid_x,
     int                   num_grid_y,
     IMPShapeType          current_shape,
-
-    xvec3f**       p_audio_points,
-    xt_spinlock_t* p_lock // optional
-);
+    const xvec3f*         src_points,
+    uint32_t              src_count);
 
 void imp_draw(IMPointsFrameContext* fstate);
 
 void imp_render_y_values(const IMPointsData*, float* buffer, size_t bufferlen, float y_range_min, float y_range_max);
-void imp_sync_main_points(IMPointsData* imp, const xvec3f* ap);
+void imp_sync_main_points(IMPointsData* imp, const xvec3f* src_points, uint32_t src_count);
 
 #endif // IM_POINTS_H

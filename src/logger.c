@@ -1,3 +1,5 @@
+#define XHL_STRING_IMPL
+
 #include <stdio.h>
 #include <string.h>
 #include <xhl/files.h>

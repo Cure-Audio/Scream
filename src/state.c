@@ -106,10 +106,10 @@ void cplug_saveState(void* _p, const void* stateCtx, cplug_writeProc writeProc)
     {
         LFO* lfo = p->lfos + lfo_idx;
 
-        for (int pattern_idx = 0; pattern_idx < ARRLEN(lfo->points); pattern_idx++)
+        for (int pattern_idx = 0; pattern_idx < ARRLEN(lfo->patterns); pattern_idx++)
         {
-            size_t npoints       = xarr_len(lfo->points[pattern_idx]);
-            size_t arrsize_bytes = npoints * sizeof(lfo->points[pattern_idx][0]);
+            size_t npoints       = lfo->patterns[pattern_idx].main.count;
+            size_t arrsize_bytes = npoints * sizeof(lfo->patterns[pattern_idx].main.points[0]);
             // Round up to 16 bytes alignment
             arrsize_bytes = (arrsize_bytes + 0xf) & ~0xf;
             xassert((arrsize_bytes & 0xf) == 0);
@@ -121,8 +121,9 @@ void cplug_saveState(void* _p, const void* stateCtx, cplug_writeProc writeProc)
     size_t       state_size = sizeof(PluginState) + requried_blob_size;
     PluginState* state      = xcalloc(1, state_size);
 
-    _Static_assert(sizeof(state->params) == sizeof(p->main_params), "");
-    memcpy(state->params, p->main_params, sizeof(p->main_params));
+    _Static_assert(ARRLEN(state->params) == PARAM_COUNT, "");
+    for (int i = 0; i < PARAM_COUNT; i++)
+        state->params[i] = cparams_get(p->params, i);
 
     _Static_assert(sizeof(state->lfo_mod_amounts) == sizeof(p->lfo_mod_amounts), "");
     _Static_assert(ARRLEN(state->lfo_mod_amounts) == ARRLEN(p->lfo_mod_amounts), "");
@@ -141,7 +142,7 @@ void cplug_saveState(void* _p, const void* stateCtx, cplug_writeProc writeProc)
         _Static_assert(ARRLEN(state->lfos[0].grid_x) == ARRLEN(state->lfos[0].patterns), "");
         _Static_assert(ARRLEN(state->lfos[0].grid_x) == ARRLEN(p->lfos[0].grid_x), "");
         _Static_assert(ARRLEN(state->lfos[0].grid_x) == ARRLEN(p->lfos[0].grid_y), "");
-        _Static_assert(ARRLEN(state->lfos[0].grid_x) == ARRLEN(p->lfos[0].points), "");
+        _Static_assert(ARRLEN(state->lfos[0].grid_x) == ARRLEN(p->lfos[0].patterns), "");
         _Static_assert(sizeof(state->lfos[0].grid_x) == sizeof(p->lfos[0].grid_x), "");
         _Static_assert(sizeof(state->lfos[0].grid_x) == sizeof(p->lfos[0].grid_y), "");
 
@@ -150,8 +151,9 @@ void cplug_saveState(void* _p, const void* stateCtx, cplug_writeProc writeProc)
 
         for (int k = 0; k < ARRLEN(state->lfos[i].patterns); k++)
         {
-            size_t npoints              = xarr_len(p->lfos[i].points[k]);
-            size_t arrsize_bytes        = npoints * sizeof(p->lfos[i].points[k][0]);
+            const LFOPoints* lp                   = &p->lfos[i].patterns[k].main;
+            size_t           npoints              = lp->count;
+            size_t           arrsize_bytes        = npoints * sizeof(lp->points[0]);
             size_t arrsize_bytes_padded = (arrsize_bytes + 0xf) & ~0xf;
 
             bool will_not_overflow =
@@ -162,7 +164,7 @@ void cplug_saveState(void* _p, const void* stateCtx, cplug_writeProc writeProc)
                 state->lfos[i].patterns[k].array_length = npoints;
                 state->lfos[i].patterns[k].blob_offset  = blob_write_pos;
                 void* write_pos                         = state->blob + blob_write_pos;
-                memcpy(write_pos, p->lfos[i].points[k], arrsize_bytes);
+                memcpy(write_pos, lp->points, arrsize_bytes);
 
                 blob_write_pos += arrsize_bytes_padded;
             }
@@ -181,6 +183,7 @@ void cplug_saveState(void* _p, const void* stateCtx, cplug_writeProc writeProc)
     xfree(state);
 }
 
+// [Inside cparams_load_begin/end]
 void state_update_params(Plugin* p, double* state_params, size_t num_params)
 {
     for (int i = 0; i < PARAM_COUNT; i++)
@@ -197,11 +200,9 @@ void state_update_params(Plugin* p, double* state_params, size_t num_params)
         ParamID param_id = cplug_getParameterID(p, i);
         cplug_getParameterRange(p, param_id, &vmin, &vmax);
         xassert(vmax > vmin);
-        p->main_params[i] = xm_clampd(v, vmin, vmax);
+        cparams_load_set(p->params, i, xm_clampd(v, vmin, vmax));
     }
-
-    memcpy(p->audio_params, p->main_params, sizeof(p->main_params));
-    p->cplug_ctx->rescan(p->cplug_ctx, CPLUG_FLAG_RESCAN_PARAM_VALUES);
+    // cparams_load_end() raises a flag. The next main_param_events() asks the host to rescan
 }
 
 // [main thread]
@@ -217,8 +218,9 @@ void cplug_loadState(void* _p, const void* stateCtx, cplug_readProc readProc)
     // Since v0.2.5 the default value was changed, so old saved projects will likely load with the old
     // and undesirable default value. Here we set the output gain to 100%, or 0dB so the user continues
     // to get the same gain
-    p->main_params[PARAM_OUTPUT_GAIN]  = 1;
-    p->audio_params[PARAM_OUTPUT_GAIN] = 1;
+    // Until the last load ends, the audio thread keeps playing the previous values
+    cparams_load_begin(p->params);
+    cparams_load_set(p->params, PARAM_OUTPUT_GAIN, 1);
 
     if (ret != 0 && ret != sizeof(header))
     {
@@ -262,16 +264,13 @@ void cplug_loadState(void* _p, const void* stateCtx, cplug_readProc readProc)
                 for (int k = 0; k < ARRLEN(p->lfos[0].grid_y); k++)
                     p->lfos[i].grid_y[k] = 4;
 
-                // !!!
-                for (int k = 0; k < ARRLEN(p->lfos[0].points); k++)
+                for (int k = 0; k < ARRLEN(p->lfos[0].patterns); k++)
                 {
-                    xt_spinlock_lock(&p->lfos[i].spinlocks[k]);
-
-                    xarr_setlen(p->lfos[i].points[k], 2);
-                    p->lfos[i].points[k][0] = pt1;
-                    p->lfos[i].points[k][1] = pt2;
-
-                    xt_spinlock_unlock(&p->lfos[i].spinlocks[k]);
+                    LFOPattern* pat   = &p->lfos[i].patterns[k];
+                    pat->main.count     = 2;
+                    pat->main.points[0] = pt1;
+                    pat->main.points[1] = pt2;
+                    lfo_pattern_publish(pat);
                 }
             }
         }
@@ -321,9 +320,6 @@ void cplug_loadState(void* _p, const void* stateCtx, cplug_readProc readProc)
                 p->lfo_loop_type[1]    = state->lfo_loop_type[1];
                 p->selected_lfo_idx    = state->selected_lfo_idx;
 
-                // spare array
-                xvec3f* dst_points = NULL;
-
                 for (int lfo_idx = 0; lfo_idx < ARRLEN(state->lfos); lfo_idx++)
                 {
                     LFO* lfo = p->lfos + lfo_idx;
@@ -339,32 +335,29 @@ void cplug_loadState(void* _p, const void* stateCtx, cplug_readProc readProc)
 
                         size_t  src_npoints = arrheader->array_length;
                         xvec3f* src_points  = (xvec3f*)(state->blob + arrheader->blob_offset);
+                        if (src_npoints > IMP_MAX_POINTS)
+                        {
+                            log_error("[WARNING] LFO pattern has %zu points. Keeping the first %d", src_npoints, IMP_MAX_POINTS);
+                            src_npoints = IMP_MAX_POINTS;
+                        }
 
-                        xarr_setlen(dst_points, src_npoints);
-
-                        size_t num_bytes = sizeof(*dst_points) * src_npoints;
+                        size_t num_bytes = sizeof(*src_points) * src_npoints;
                         xassert(arrheader->blob_offset + num_bytes <= state->blob_length);
 
-                        memcpy(dst_points, src_points, num_bytes);
-
-                        // !!! Audio is still running when running cplug_loadState()
-                        {
-                            xt_spinlock_lock(&lfo->spinlocks[pattern_idx]);
-
-                            dst_points =
-                                xt_atomic_exchange_ptr((xt_atomic_ptr_t*)&lfo->points[pattern_idx], dst_points);
-
-                            xt_spinlock_unlock(&lfo->spinlocks[pattern_idx]);
-                        }
+                        LFOPattern* pat = &lfo->patterns[pattern_idx];
+                        pat->main.count = src_npoints;
+                        memcpy(pat->main.points, src_points, num_bytes);
+                        // Audio is still running during cplug_loadState(). It picks this up on its next read
+                        lfo_pattern_publish(pat);
                     }
                 }
-
-                xarr_free(dst_points);
             }
 
             xfree(state);
         }
     }
+
+    cparams_load_end(p->params);
 
     if (p->gui)
     {

@@ -391,7 +391,7 @@ if (WIN32 AND CMAKE_BUILD_TYPE MATCHES Debug)
     string(REPLACE "/" "\\\\" SOURCE_DIR_WIN ${PROJECT_SOURCE_DIR})
     string(REPLACE "/" "\\\\" BINARY_DIR_WIN ${CMAKE_BINARY_DIR})
 
-    add_executable(${PROJECT_NAME}_hotreload WIN32 modules/CPLUG/src/cplug_standalone_win.c)
+    add_executable(${PROJECT_NAME}_hotreload WIN32 modules/CPLUG/src/cplug_standalone_win.c src/logger.c)
     target_compile_definitions(${PROJECT_NAME}_hotreload PRIVATE
         HOTRELOAD_WATCH_DIR="${SOURCE_DIR_WIN}\\\\src"
         HOTRELOAD_LIB_PATH="${BINARY_DIR_WIN}\\\\${CMAKE_BUILD_TYPE}\\\\${HOTRELOAD_LIB_NAME}.dll"

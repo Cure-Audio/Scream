@@ -35,7 +35,7 @@ typedef struct https_response
 
     int status_code;
 
-    xt_atomic_uint64_t flags;
+    xatomic_u64 flags;
 } https_response;
 
 void https_free(https_response* res);
