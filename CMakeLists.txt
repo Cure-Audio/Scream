@@ -6,7 +6,7 @@ project(Scream
     VERSION 1.0.12
     DESCRIPTION ""
     HOMEPAGE_URL "https://github.com/Cure-Audio/Scream"
-    LANGUAGES C)
+    LANGUAGES C CXX)
 set(COMPANY_NAME "Cure Audio")
 
 set(PRODUCT_NAME ${PROJECT_NAME}) # used by info.plist
@@ -68,6 +68,7 @@ if (CMAKE_C_COMPILER_ID STREQUAL "Clang" OR CMAKE_C_COMPILER_ID STREQUAL "AppleC
         -Wno-c++17-extensions
         -Wno-c++20-extensions
         -Wno-microsoft-enum-forward-reference
+        -Wno-c99-designator
         )
 endif()
 # list(APPEND CMAKE_C_FLAGS -fsanitize=address)
@@ -110,6 +111,7 @@ set(PLUGIN_DEFINITIONS
     CPLUG_PLUGIN_NAME="${PROJECT_NAME}"
     CPLUG_PLUGIN_URI="${PROJECT_HOMEPAGE_URL}"
     CPLUG_PLUGIN_VERSION="${PROJECT_VERSION}"
+    CPLUG_VERSION_INT=${MACOSX_BUNDLE_VERSION_INT}
     _HAS_EXCEPTIONS=0
     STBI_NO_STDIO
     STBI_NO_LINEAR
@@ -164,6 +166,18 @@ set(PLUGIN_INCLUDE
     )
 
 set(PLUGIN_LIBRARIES "")
+
+# AAX stuff is NDA, so actual content it's hidden from the public repo
+option(WANT_AAX "Build the AAX plugin (requires the AAX SDK in modules/aax)" OFF)
+if (WANT_AAX)
+    list(APPEND PLUGIN_SOURCES
+        modules/aax/src/aax_port.cpp
+        modules/aax/src/Exports.cpp
+        modules/aax/AAX_Unity.cpp)
+    list(APPEND PLUGIN_INCLUDE
+        modules/aax/Interfaces
+        modules/aax/Interfaces/ACF)
+endif()
 
 if (WIN32)
     list(APPEND PLUGIN_DEFINITIONS UNICODE _UNICODE _USE_MATH_DEFINES PW_DX11)
@@ -294,6 +308,8 @@ elseif(WIN32)
         PDB_NAME ${PROJECT_NAME}_plugin
         )
 
+    set(PLUGIN_PATH "${CMAKE_BINARY_DIR}/${CMAKE_BUILD_TYPE}/${PROJECT_NAME}_plugin.dll")
+    set(AAX_SYSTEM_PLUGINS_DIR "C:\\Program Files\\Common Files\\Avid\\Audio\\Plug-Ins")
     set(VST3_BUILD_PATH ${CMAKE_BINARY_DIR}/${CMAKE_BUILD_TYPE}/${PROJECT_NAME}.vst3)
     add_custom_command(TARGET ${PROJECT_NAME}_plugin POST_BUILD
         # https://steinbergmedia.github.io/vst3_dev_portal/pages/Technical+Documentation/Locations+Format/Plugin+Format.html
@@ -301,7 +317,7 @@ elseif(WIN32)
         COMMAND ${CMAKE_COMMAND} -E make_directory ${VST3_BUILD_PATH}
         COMMAND ${CMAKE_COMMAND} -E make_directory "${VST3_BUILD_PATH}/Contents"
         COMMAND ${CMAKE_COMMAND} -E make_directory "${VST3_BUILD_PATH}/Contents/x86_64-win"
-        COMMAND ${CMAKE_COMMAND} -E copy "${CMAKE_BINARY_DIR}/${CMAKE_BUILD_TYPE}/${PROJECT_NAME}_plugin.dll" "${VST3_BUILD_PATH}/Contents/x86_64-win/${PROJECT_NAME}.vst3"
+        COMMAND ${CMAKE_COMMAND} -E copy "${PLUGIN_PATH}" "${VST3_BUILD_PATH}/Contents/x86_64-win/${PROJECT_NAME}.vst3"
         COMMAND ${CMAKE_COMMAND} -E copy "${CMAKE_CURRENT_SOURCE_DIR}/assets/PlugIn.ico"                      "${VST3_BUILD_PATH}/PlugIn.ico"
         COMMAND ${CMAKE_COMMAND} -E copy "${CMAKE_CURRENT_SOURCE_DIR}/assets/desktop.ini.in"                  "${VST3_BUILD_PATH}/desktop.ini"
         COMMAND attrib +s +h ${VST3_BUILD_PATH}/desktop.ini
@@ -311,9 +327,19 @@ elseif(WIN32)
         COMMAND ${CMAKE_COMMAND} -E echo "Installing ${VST3_BUILD_PATH} to C:\\Program Files\\Common Files\\VST3"
         COMMAND ${CMAKE_COMMAND} -E copy_directory  "${VST3_BUILD_PATH}" "C:\\Program Files\\Common Files\\VST3\\${PROJECT_NAME}.vst3"
 
-        COMMAND ${CMAKE_COMMAND} -E echo "Installing ${CMAKE_BINARY_DIR}/${CMAKE_BUILD_TYPE}/${PROJECT_NAME}_plugin.dll to C:\\Program Files\\Common Files\\CLAP\\${PROJECT_NAME}.clap"
-        COMMAND ${CMAKE_COMMAND} -E copy "${CMAKE_BINARY_DIR}/${CMAKE_BUILD_TYPE}/${PROJECT_NAME}_plugin.dll" "C:\\Program Files\\Common Files\\CLAP\\${PROJECT_NAME}.clap"
+        COMMAND ${CMAKE_COMMAND} -E echo "Installing ${PLUGIN_PATH} to C:\\Program Files\\Common Files\\CLAP\\${PROJECT_NAME}.clap"
+        COMMAND ${CMAKE_COMMAND} -E copy "${PLUGIN_PATH}" "C:\\Program Files\\Common Files\\CLAP\\${PROJECT_NAME}.clap"
         )
+    if (WANT_AAX)
+        add_custom_command(TARGET ${PROJECT_NAME}_plugin POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E echo "Installing ${PLUGIN_PATH} to ${AAX_SYSTEM_PLUGINS_DIR}\\${PROJECT_NAME}.aaxplugin\\Contents\\x64\\${PROJECT_NAME}.aaxplugin"
+        COMMAND ${CMAKE_COMMAND} -E make_directory "${AAX_SYSTEM_PLUGINS_DIR}"
+        COMMAND ${CMAKE_COMMAND} -E make_directory "${AAX_SYSTEM_PLUGINS_DIR}/${PROJECT_NAME}.aaxplugin"
+        COMMAND ${CMAKE_COMMAND} -E make_directory "${AAX_SYSTEM_PLUGINS_DIR}/${PROJECT_NAME}.aaxplugin/Contents"
+        COMMAND ${CMAKE_COMMAND} -E make_directory "${AAX_SYSTEM_PLUGINS_DIR}/${PROJECT_NAME}.aaxplugin/Contents/x64"
+        COMMAND ${CMAKE_COMMAND} -E copy "${PLUGIN_PATH}" "${AAX_SYSTEM_PLUGINS_DIR}/${PROJECT_NAME}.aaxplugin/Contents/x64/${PROJECT_NAME}.aaxplugin"
+        )
+    endif()
     target_link_libraries(${PROJECT_NAME}_plugin PRIVATE ${PLUGIN_LIBRARIES})
     target_include_directories(${PROJECT_NAME}_plugin PRIVATE ${PLUGIN_INCLUDE})
     target_compile_definitions(${PROJECT_NAME}_plugin PRIVATE ${PLUGIN_DEFINITIONS} CPLUG_BUILD_VST3 CPLUG_BUILD_CLAP CPLUG_BUILD_AUV2)

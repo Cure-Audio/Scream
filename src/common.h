@@ -19,6 +19,8 @@
 #define CPLUG_WANT_GUI      1
 #define CPLUG_GUI_RESIZABLE 1
 
+#define CPLUG_PLUGIN_DESCRIPTION "Scream Filter"
+
 // See list of categories here: https://steinbergmedia.github.io/vst3_doc/vstinterfaces/group__plugType.html
 #define CPLUG_VST3_CATEGORIES "Fx|Filter"
 
@@ -31,9 +33,14 @@
 #define CPLUG_AUV2_VIEW_CLASS MY_CONCAT(PW_PREFIX, UIView)
 #endif
 
-#define CPLUG_CLAP_ID          "com.cureaudio.scream"
-#define CPLUG_CLAP_DESCRIPTION "Scream Filter"
-#define CPLUG_CLAP_FEATURES    CLAP_PLUGIN_FEATURE_FILTER
+#define CPLUG_CLAP_ID       "com.cureaudio.scream"
+#define CPLUG_CLAP_FEATURES CLAP_PLUGIN_FEATURE_FILTER
+
+#define CPLUG_AAX_PRODUCT_ID       'SCRM'
+#define CPLUG_AAX_PLUGIN_ID_NATIVE 1
+#define CPLUG_AAX_MANUFACTURE_ID   'CURE'
+#define CPLUG_AAX_CATEGORIES       AAX_ePlugInCategory_Effect
+#define CPLUG_AAX_EFFECT_ID        "com.cureaudio.scream"
 
 #include <xhl/alloc.h>
 #include <xhl/debug.h>
@@ -41,8 +48,14 @@
 #define ARRLEN(arr) (sizeof(arr) / sizeof(arr[0]))
 #define STRLEN(str) (ARRLEN(str) - 1)
 
+#ifdef __cplusplus
+#define EXTERN extern "C"
+#else
+#define EXTERN extern
+#endif // __cplusplus
+
 #ifndef NDEBUG
-void println(const char* const fmt, ...);
+EXTERN void println(const char* const fmt, ...);
 #define cplug_log println
 #else
 #define println(...)
