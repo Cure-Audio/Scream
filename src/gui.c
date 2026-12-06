@@ -75,7 +75,6 @@ static void my_sg_logger(
     if (!message_or_null)
         message_or_null = "";
     log_error("[%s] %s %u:%s", LOG_LEVEL[log_level], message_or_null, line_nr, filename_or_null);
-    xassert(false);
 }
 
 void* my_sg_allocator_alloc(size_t size, void* user_data)

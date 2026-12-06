@@ -42,9 +42,6 @@
 #define CPLUG_AAX_CATEGORIES       AAX_ePlugInCategory_Effect
 #define CPLUG_AAX_EFFECT_ID        "com.cureaudio.scream"
 
-#include <xhl/alloc.h>
-#include <xhl/debug.h>
-
 #define ARRLEN(arr) (sizeof(arr) / sizeof(arr[0]))
 #define STRLEN(str) (ARRLEN(str) - 1)
 
@@ -69,6 +66,12 @@ void log_error(const char* fmt, ...);
 #define XALIGN(a) __attribute__((aligned(a)))
 #endif
 
+#define MY_ASSERT(cond)                                                                                                \
+    if (!(cond))                                                                                                       \
+    {                                                                                                                  \
+        println("ASSERTION FAILURE: %s - %s:%d", #cond, __FILE__, __LINE__);                                           \
+    }
+
 #define XFILES_ASSERT(cond) CPLUG_LOG_ASSERT(cond)
 
 #define LOG_MALLOC(sz)    (println("malloc(%s) (%llu) - %s:%d", #sz, (sz), __FILE__, __LINE__), xmalloc(sz))
@@ -88,12 +91,10 @@ void log_error(const char* fmt, ...);
 #define XVG_MALLOC(sz)       MY_MALLOC(sz)
 #define XVG_REALLOC(ptr, sz) MY_REALLOC(ptr, sz)
 #define XVG_FREE(ptr)        MY_FREE(ptr)
-#define XVG_ASSERT           xassert
 
 #define STBI_MALLOC(sz)       MY_MALLOC(sz)
 #define STBI_REALLOC(ptr, sz) MY_REALLOC(ptr, sz)
 #define STBI_FREE(ptr)        MY_FREE(ptr)
-#define STBI_ASSERT           xassert
 
 #define XFILES_MALLOC(sz)       MY_MALLOC(sz)
 #define XFILES_REALLOC(ptr, sz) MY_REALLOC(ptr, sz)
@@ -109,6 +110,13 @@ void log_error(const char* fmt, ...);
                      ( hex        & 0xff) / 255.0f}
 // clang-format on
 
+#include <xhl/alloc.h>
+#include <xhl/debug.h>
+
 #include <cplug.h>
+
+#define XVG_ASSERT       xassert
+#define STBI_ASSERT      xassert
+#define XTR_ASSERT(cond) MY_ASSERT(cond)
 
 #endif // PLUGIN_CONFIG_H
