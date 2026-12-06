@@ -5,5 +5,5 @@
 .vscode
 build
 dist
-src/shaders/*.h
+src/shaders/**/*.h
 installer/LICENSE

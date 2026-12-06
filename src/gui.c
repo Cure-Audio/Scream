@@ -29,6 +29,10 @@
 
 #include <shaders.glsl.h>
 
+#ifdef __EMSCRIPTEN__
+#include <emscripten/emscripten.h>
+#endif
+
 #if defined(CPLUG_BUILD_STANDALONE)
 // #define SYNTH_HUD
 #endif
@@ -387,6 +391,8 @@ void* pw_create_gui(void* _plugin, void* _pw)
 #elif PW_DX11
     env.d3d11.device         = pw_get_dx11_device(gui->pw);
     env.d3d11.device_context = pw_get_dx11_device_context(gui->pw);
+#elif PW_WGPU
+    env.wgpu.device = pw_get_wgpu_device(gui->pw);
 #endif
     gui->sg = sg_setup(&(sg_desc){
         .allocator =
@@ -420,7 +426,10 @@ void* pw_create_gui(void* _plugin, void* _pw)
     {
         // Font
         char path[1024];
-#ifdef NDEBUG
+#if defined(__EMSCRIPTEN__)
+        // Embedded into the wasm at link time (--embed-file)
+        int len = xfmt(path, 0, "%s", "/assets/");
+#elif defined(NDEBUG)
         // Requires installer putting assets in correct folder
         int         len             = xfiles_get_user_directory(path, sizeof(path), XFILES_USER_DIRECTORY_APPDATA);
         const char* relpath_plugin  = XFILES_DIR_STR "Cure Audio" XFILES_DIR_STR "Scream" XFILES_DIR_STR;
@@ -530,8 +539,14 @@ void pw_get_info(struct PWGetInfo* info)
         uint32_t max_width  = (uint32_t)((float)screen_width * 0.8f);
         uint32_t max_height = (uint32_t)((float)screen_height * 0.8f);
 
-        p->width  = xm_minu(max_width, p->width);
-        p->height = xm_minu(max_height, p->height);
+        uint32_t min_width  = (uint32_t)(GUI_MIN_WIDTH);
+        uint32_t min_height = (uint32_t)(GUI_MIN_HEIGHT);
+        if (p->lfo_section_open)
+            min_height += (uint32_t)(CONTENT_HEIGHT);
+
+        // Small screens (or a browser's screen size) can push the GUI below its minimum, and the layout asserts
+        p->width  = xm_maxu(min_width, xm_minu(max_width, p->width));
+        p->height = xm_maxu(min_height, xm_minu(max_height, p->height));
 
         info->init_size.width  = p->width;
         info->init_size.height = p->height;
@@ -917,6 +932,8 @@ int thread_run_hyperlink(void* data)
 
 #if defined(_WIN32)
     ShellExecuteA(NULL, "open", url, NULL, NULL, 1);
+#elif defined(__EMSCRIPTEN__)
+    EM_ASM({ window.open(UTF8ToString($0), "_blank", "noopener"); }, url);
 #elif defined(__APPLE__)
     char buf[256];
     xfmt(buf, 0, "open %s", url);
@@ -1123,6 +1140,9 @@ void pw_tick(void* _gui)
 #if defined(_WIN32)
     // Using the CPLUG window extension, we have configured our DXGI backbuffer count to a maximum of 2
     const uint32_t MAX_DUP_BACKBUFFER_COUNT = 2 + 2;
+#elif defined(__EMSCRIPTEN__)
+    // WebGPU canvases are single buffered from our point of view. The browser composites after each frame callback
+    const uint32_t MAX_DUP_BACKBUFFER_COUNT = 1;
 #elif defined(__APPLE__)
     // Using the CPLUG window extension, we use the default settings in MTKView, which appears to work fine with
     const uint32_t MAX_DUP_BACKBUFFER_COUNT = 1;
@@ -1340,6 +1360,9 @@ void pw_tick(void* _gui)
 #endif
 #if PW_DX11
         .d3d11.render_view = pw_get_dx11_render_target_view(gui->pw),
+#endif
+#if PW_WGPU
+        .wgpu.render_view = pw_get_wgpu_render_view(gui->pw),
 #endif
     };
 
@@ -2404,6 +2427,8 @@ void pw_tick(void* _gui)
 #define PLATFORM_NAME "Windows"
 #elif defined(__APPLE__)
 #define PLATFORM_NAME "macOS"
+#elif defined(__EMSCRIPTEN__)
+#define PLATFORM_NAME "Web"
 #endif
 
             const char*    plugin_type_name = "";
@@ -2420,6 +2445,8 @@ void pw_tick(void* _gui)
             const char* os_name = "Windows";
 #elif __APPLE__
             const char* os_name = "macOS";
+#elif __EMSCRIPTEN__
+            const char* os_name = "Web";
 #endif
             len = xfmt(text, len, "v%s | %s | %s", CPLUG_PLUGIN_VERSION, plugin_type_name, os_name);
         }

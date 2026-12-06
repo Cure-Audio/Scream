@@ -644,7 +644,7 @@ bool ted_handle_key_down(TextEditor* ted, void* pw, const PWEvent* event)
     const bool alt_opt  = mods & PW_MOD_PLATFORM_KEY_ALT;
     const bool shift    = mods & PW_MOD_KEY_SHIFT;
 
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__EMSCRIPTEN__)
     const bool jump_word = ctrl_cmd;
     const bool jump_line = false; // Does't seem to be possible on Windows
 #elif defined(__APPLE__)

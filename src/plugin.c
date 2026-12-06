@@ -24,6 +24,10 @@
     unsigned int newMXCSR = oldMXCSR |= 0x8040; /* set DAZ and FZ bits        */                                       \
     _mm_setcsr(newMXCSR);                       /* write the new MXCSR setting to the MXCSR */
 #define RESTORE_DENORMALS _mm_setcsr(oldMXCSR);
+#elif defined(__EMSCRIPTEN__)
+// Wasm has no flush-to-zero control
+#define DISABLE_DENORMALS
+#define RESTORE_DENORMALS
 #else
 #include <fenv.h>
 #if defined(__x86_64__)

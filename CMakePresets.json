@@ -1,0 +1,38 @@
+{
+    "version": 6,
+    "cmakeMinimumRequired": {
+        "major": 3,
+        "minor": 25,
+        "patch": 0
+    },
+    "configurePresets": [
+        {
+            "name": "WasmRelease",
+            "displayName": "Wasm Release",
+            "description": "Release Emscripten build of the standalone. Needs EMSDK set (emsdk_env).",
+            "generator": "Ninja",
+            "binaryDir": "${sourceDir}/build/${presetName}",
+            "toolchainFile": "$env{EMSDK}/upstream/emscripten/cmake/Modules/Platform/Emscripten.cmake",
+            "environment": {
+                "EM_CONFIG": "$env{EMSDK}/.emscripten"
+            },
+            "cacheVariables": {
+                "CMAKE_BUILD_TYPE": "Release",
+                "CMAKE_EXPORT_COMPILE_COMMANDS": "ON"
+            }
+        },
+        {
+            "name": "WasmDebug",
+            "displayName": "Wasm Debug",
+            "description": "Debug Emscripten build of the standalone.",
+            "inherits": "WasmRelease",
+            "cacheVariables": {
+                "CMAKE_BUILD_TYPE": "Debug"
+            }
+        }
+    ],
+    "buildPresets": [
+        { "name": "WasmRelease", "configurePreset": "WasmRelease" },
+        { "name": "WasmDebug", "configurePreset": "WasmDebug" }
+    ]
+}

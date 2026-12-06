@@ -120,7 +120,9 @@ void log_error(const char* fmt, ...)
             date.second,
             date.millisecond);
 
+#ifndef __EMSCRIPTEN__ // xhl/system.h has no web implementation
         xsys_print(&g_xsysinfo);
+#endif
     }
 #endif // NDEBUG
 

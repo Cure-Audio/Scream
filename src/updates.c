@@ -9,6 +9,12 @@
 UpdatesStatus UPDATE_STATUS   = 0;
 char          UPDATE_URL[512] = {0};
 
+#ifdef __EMSCRIPTEN__
+// Browsers can't open raw sockets, and the page is always the latest version anyway
+void updates_init() { UPDATE_STATUS = UPDATE_STATUS_UNAVAILABLE; }
+void updates_deinit() {}
+#else
+
 int             g_updates_refcount = 0;
 xt_thread_ptr_t g_updates_thread   = NULL;
 https_response  g_updates_response = {0};
@@ -91,3 +97,4 @@ void updates_deinit()
         https_cancel(&g_updates_response, &g_updates_thread);
     }
 }
+#endif // __EMSCRIPTEN__

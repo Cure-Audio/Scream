@@ -117,3 +117,17 @@ sh ./shaders.sh
 cmake -B build -G Ninja .
 cmake --build build
 ```
+
+#### Web (Wasm)
+
+The standalone also builds for the browser with [Emscripten](https://emscripten.org), drawing with WebGPU. Needs `EMSDK` set (run `emsdk_env`). The shader scripts above also generate the WGSL headers it uses.
+
+```
+cmake -B build -G Ninja .
+cmake --build build --target Scream_web
+./build/Debug/Scream_web
+```
+
+Building `Scream_web` configures and builds the `WasmDebug` (or `WasmRelease`) preset from [CMakePresets.json](CMakePresets.json). Running it serves the page with the COOP/COEP headers the AudioWorklet needs, and opens it in your browser. Opening the `.html` from disk won't work. To build only the Wasm: `cmake --preset WasmRelease && cmake --build --preset WasmRelease`.
+
+The browser needs WebGPU (recent Chrome/Edge, or Safari/Firefox with it enabled). The web build doesn't check for updates.

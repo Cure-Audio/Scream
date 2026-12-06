@@ -3,7 +3,7 @@
 #include <xhl/maths.h>
 #include <xhl/string.h>
 
-#ifdef __APPLE__
+#if defined(__APPLE__) || defined(__EMSCRIPTEN__)
 #define strcmpi my_strcmpi
 #include <ctype.h>
 bool my_strcmpi(const char* a, const char* ext)
