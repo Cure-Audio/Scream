@@ -79,10 +79,9 @@ void do_lfo_shaders(void* uptr)
         gui->lfo_playhead_trail[idx] = y;
     }
 
-    sg_pipeline pip;
+    sg_pipeline pip                = gui->pip_lfo_vertical_grad;
     imgui_rect* grid_area          = &gui->imp.area;
-    bool        have_all_resources = true;
-    have_all_resources &= resource_get_pipeline(&gui->resource_manager, &pip, lfo_vertical_grad_shader_desc, 0);
+    bool        have_all_resources = sg_query_pipeline_state(pip) == SG_RESOURCESTATE_VALID;
     // imgui_rect* grid_area          = NULL;
     // have_all_resources &=
     //     resource_get_data_fixed(&gui->resource_manager, RID_LFO_GRID_AREA, (void**)&grid_area, sizeof(*grid_area),

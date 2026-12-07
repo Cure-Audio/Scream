@@ -145,6 +145,10 @@ typedef struct GUI
     TextEditor      texteditor;
     ResourceManager resource_manager;
 
+    // Created once at init. WebGPU can't compile shaders mid-frame
+    sg_shader   shd_knob, shd_bg, shd_lfo_vertical_grad;
+    sg_pipeline pip_knob, pip_bg, pip_lfo_vertical_grad;
+
     IMPointsData imp;
     Tooltip      tooltip;
 

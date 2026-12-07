@@ -365,6 +365,21 @@ void icons_end_frame(IconMap* m)
     }
 }
 
+static sg_pipeline make_alpha_blend_pipeline(sg_shader shd)
+{
+    return sg_make_pipeline(&(sg_pipeline_desc){
+        .shader    = shd,
+        .colors[0] = {
+            .write_mask = SG_COLORMASK_RGBA,
+            .blend      = {
+                     .enabled          = true,
+                     .src_factor_rgb   = SG_BLENDFACTOR_SRC_ALPHA,
+                     .src_factor_alpha = SG_BLENDFACTOR_ONE,
+                     .dst_factor_rgb   = SG_BLENDFACTOR_ONE_MINUS_SRC_ALPHA,
+                     .dst_factor_alpha = SG_BLENDFACTOR_ONE,
+            }}});
+}
+
 void* pw_create_gui(void* _plugin, void* _pw)
 {
     CPLUG_LOG_ASSERT(_plugin);
@@ -405,6 +420,16 @@ void* pw_create_gui(void* _plugin, void* _pw)
         .logger             = my_sg_logger,
         .pipeline_pool_size = 512,
     });
+
+    gui->shd_knob              = sg_make_shader(knob_shader_desc(sg_query_backend()));
+    gui->shd_bg                = sg_make_shader(bg_shader_desc(sg_query_backend()));
+    gui->shd_lfo_vertical_grad = sg_make_shader(lfo_vertical_grad_shader_desc(sg_query_backend()));
+    gui->pip_knob              = make_alpha_blend_pipeline(gui->shd_knob);
+    gui->pip_bg                = make_alpha_blend_pipeline(gui->shd_bg);
+    gui->pip_lfo_vertical_grad = make_alpha_blend_pipeline(gui->shd_lfo_vertical_grad);
+    xassert(sg_query_pipeline_state(gui->pip_knob) == SG_RESOURCESTATE_VALID);
+    xassert(sg_query_pipeline_state(gui->pip_bg) == SG_RESOURCESTATE_VALID);
+    xassert(sg_query_pipeline_state(gui->pip_lfo_vertical_grad) == SG_RESOURCESTATE_VALID);
 
     tooltip_init(&gui->tooltip);
     gui->tooltip.settings.colour_border = 0x8A94A8ff;
@@ -872,8 +897,8 @@ void do_knob_shader(void* uptr)
     GUI*           gui = uptr;
     LayoutMetrics* lm  = &gui->layout;
 
-    sg_pipeline pip;
-    bool ok = resource_get_pipeline(&gui->resource_manager, &pip, knob_shader_desc, RESOURCE_FLAG_NODESTROY_ENDFRAME);
+    sg_pipeline pip = gui->pip_knob;
+    bool        ok  = sg_query_pipeline_state(pip) == SG_RESOURCESTATE_VALID;
     xassert(ok);
     if (ok)
     {
@@ -945,9 +970,15 @@ int thread_run_hyperlink(void* data)
 
 void open_hyperlink(const char* url)
 {
+#if defined(__EMSCRIPTEN__)
+    // Threads are Web Workers, which have no window. window.open doesn't block, and calling it here keeps the user
+    // activation from the click, so popup blockers allow it
+    thread_run_hyperlink((void*)url);
+#else
     // non blocking
     xt_thread_ptr_t thread = xt_thread_create(thread_run_hyperlink, (void*)url, XTHREAD_STACK_SIZE_DEFAULT);
     xt_thread_detach(thread); // auto-destroy resources when thread ends
+#endif
 }
 
 void draw_checkbox(XVGCommandList* xvg, float width, float cy, float r, float scale, bool on)
@@ -983,8 +1014,8 @@ void do_background_shader(void* _gui)
 {
     GUI*           gui = _gui;
     LayoutMetrics* lm  = &gui->layout;
-    sg_pipeline    pip = {0};
-    bool           ok  = resource_get_pipeline(&gui->resource_manager, &pip, bg_shader_desc, 0);
+    sg_pipeline    pip = gui->pip_bg;
+    bool           ok  = sg_query_pipeline_state(pip) == SG_RESOURCESTATE_VALID;
 
     if (ok)
     {
