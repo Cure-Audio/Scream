@@ -7,6 +7,31 @@
     },
     "configurePresets": [
         {
+            "name": "base",
+            "hidden": true,
+            "generator": "Ninja",
+            "binaryDir": "${sourceDir}/build/${presetName}",
+            "cacheVariables": {
+                "CMAKE_EXPORT_COMPILE_COMMANDS": "ON"
+            }
+        },
+        {
+            "name": "Debug",
+            "displayName": "Debug",
+            "inherits": "base",
+            "cacheVariables": {
+                "CMAKE_BUILD_TYPE": "Debug"
+            }
+        },
+        {
+            "name": "Release",
+            "displayName": "Release",
+            "inherits": "base",
+            "cacheVariables": {
+                "CMAKE_BUILD_TYPE": "Release"
+            }
+        },
+        {
             "name": "WasmRelease",
             "displayName": "Wasm Release",
             "description": "Release Emscripten build of the standalone. Needs EMSDK set (emsdk_env).",
@@ -32,6 +57,8 @@
         }
     ],
     "buildPresets": [
+        { "name": "Debug", "configurePreset": "Debug" },
+        { "name": "Release", "configurePreset": "Release" },
         { "name": "WasmRelease", "configurePreset": "WasmRelease" },
         { "name": "WasmDebug", "configurePreset": "WasmDebug" }
     ]

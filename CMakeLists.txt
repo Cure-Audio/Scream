@@ -1,4 +1,14 @@
 cmake_minimum_required(VERSION 3.16)
+# Clang everywhere. Must come before project(). Toolchain builds (Emscripten) pick their own compiler
+if (NOT CMAKE_TOOLCHAIN_FILE AND NOT CMAKE_C_COMPILER)
+    if (CMAKE_HOST_WIN32)
+        set(CMAKE_C_COMPILER clang-cl)
+        set(CMAKE_CXX_COMPILER clang-cl)
+    elseif (CMAKE_HOST_APPLE)
+        find_program(CMAKE_C_COMPILER clang REQUIRED)
+        find_program(CMAKE_CXX_COMPILER clang++ REQUIRED)
+    endif()
+endif()
 set(CMAKE_OSX_DEPLOYMENT_TARGET "10.13" CACHE STRING "Minimum OS X deployment version" FORCE)
 set(CMAKE_CONFIGURATION_TYPES "Debug;Release" CACHE STRING "" FORCE)
 
@@ -26,9 +36,9 @@ set(MACOSX_BUNDLE_MANUFACTURER "Cure") # For AU and GarageBand 10.3 compatibilit
 math(EXPR MACOSX_BUNDLE_VERSION_INT "${PROJECT_VERSION_MAJOR} << 16 | ${PROJECT_VERSION_MINOR} << 8 | ${PROJECT_VERSION_PATCH}" OUTPUT_FORMAT DECIMAL) # cool trick bro
 
 
-set(CMAKE_ARCHIVE_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/${CMAKE_BUILD_TYPE})
-set(CMAKE_LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/${CMAKE_BUILD_TYPE})
-set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/${CMAKE_BUILD_TYPE})
+set(CMAKE_ARCHIVE_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR})
+set(CMAKE_LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR})
+set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR})
 
 if (CMAKE_C_COMPILER_ID STREQUAL "MSVC")
     set(CMAKE_C_STANDARD 11)
@@ -247,7 +257,7 @@ endif()
 function(configure_info_plist target_name bundle_identifier bundle_type bundle_extension)
     configure_file(
         ${CMAKE_CURRENT_SOURCE_DIR}/modules/CPLUG/example/Info.plist.in
-        ${CMAKE_BINARY_DIR}/${CMAKE_BUILD_TYPE}/${PROJECT_NAME}.${bundle_extension}/Contents/Info.plist
+        ${CMAKE_BINARY_DIR}/${PROJECT_NAME}.${bundle_extension}/Contents/Info.plist
         @ONLY
     )
 
@@ -256,8 +266,8 @@ function(configure_info_plist target_name bundle_identifier bundle_type bundle_e
         MACOSX_BUNDLE TRUE
         OUTPUT_NAME ${PROJECT_NAME}
         BUNDLE_EXTENSION ${bundle_extension}
-        MACOSX_BUNDLE_INFO_PLIST ${CMAKE_BINARY_DIR}/${CMAKE_BUILD_TYPE}/${PROJECT_NAME}.${bundle_extension}/Contents/Info.plist
-        CMAKE_ARCHIVE_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/${CMAKE_BUILD_TYPE}/${PROJECT_NAME}.${bundle_extension}
+        MACOSX_BUNDLE_INFO_PLIST ${CMAKE_BINARY_DIR}/${PROJECT_NAME}.${bundle_extension}/Contents/Info.plist
+        CMAKE_ARCHIVE_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/${PROJECT_NAME}.${bundle_extension}
     )
 endfunction()
 
@@ -270,12 +280,12 @@ if (APPLE)
     configure_info_plist(${PROJECT_NAME}_clap ${CLAP_BUNDLE_ID} "BNDL" "clap")
     configure_info_plist(${PROJECT_NAME}_vst3 ${VST3_BUNDLE_ID} "BNDL" "vst3")
 
-    file(TOUCH_NOCREATE "${CMAKE_BINARY_DIR}/${CMAKE_BUILD_TYPE}/${PROJECT_NAME}.component/Contents/PkgInfo")
-    file(WRITE "${CMAKE_BINARY_DIR}/${CMAKE_BUILD_TYPE}/${PROJECT_NAME}.component/Contents/PkgInfo" "BNDL????")
-    file(TOUCH_NOCREATE "${CMAKE_BINARY_DIR}/${CMAKE_BUILD_TYPE}/${PROJECT_NAME}.clap/Contents/PkgInfo")
-    file(WRITE "${CMAKE_BINARY_DIR}/${CMAKE_BUILD_TYPE}/${PROJECT_NAME}.clap/Contents/PkgInfo" "BNDL????")
-    file(TOUCH_NOCREATE "${CMAKE_BINARY_DIR}/${CMAKE_BUILD_TYPE}/${PROJECT_NAME}.vst3/Contents/PkgInfo")
-    file(WRITE "${CMAKE_BINARY_DIR}/${CMAKE_BUILD_TYPE}/${PROJECT_NAME}.vst3/Contents/PkgInfo" "BNDL????")
+    file(TOUCH_NOCREATE "${CMAKE_BINARY_DIR}/${PROJECT_NAME}.component/Contents/PkgInfo")
+    file(WRITE "${CMAKE_BINARY_DIR}/${PROJECT_NAME}.component/Contents/PkgInfo" "BNDL????")
+    file(TOUCH_NOCREATE "${CMAKE_BINARY_DIR}/${PROJECT_NAME}.clap/Contents/PkgInfo")
+    file(WRITE "${CMAKE_BINARY_DIR}/${PROJECT_NAME}.clap/Contents/PkgInfo" "BNDL????")
+    file(TOUCH_NOCREATE "${CMAKE_BINARY_DIR}/${PROJECT_NAME}.vst3/Contents/PkgInfo")
+    file(WRITE "${CMAKE_BINARY_DIR}/${PROJECT_NAME}.vst3/Contents/PkgInfo" "BNDL????")
 
     target_compile_definitions(${PROJECT_NAME}_auv2 PRIVATE
          ${PLUGIN_DEFINITIONS}
@@ -300,16 +310,16 @@ if (APPLE)
     target_precompile_headers(${PROJECT_NAME}_vst3 PRIVATE src/common.h)
 
     add_custom_command(TARGET ${PROJECT_NAME}_auv2 POST_BUILD
-        COMMAND ${CMAKE_COMMAND} -E echo "Installing ${CMAKE_BINARY_DIR}/${CMAKE_BUILD_TYPE}/${PROJECT_NAME}.component to ~/Library/Audio/Plug-Ins/Components/"
-        COMMAND ${CMAKE_COMMAND} -E copy_directory "${CMAKE_BINARY_DIR}/${CMAKE_BUILD_TYPE}/${PROJECT_NAME}.component" "~/Library/Audio/Plug-Ins/Components/${PROJECT_NAME}.component"
+        COMMAND ${CMAKE_COMMAND} -E echo "Installing ${CMAKE_BINARY_DIR}/${PROJECT_NAME}.component to ~/Library/Audio/Plug-Ins/Components/"
+        COMMAND ${CMAKE_COMMAND} -E copy_directory "${CMAKE_BINARY_DIR}/${PROJECT_NAME}.component" "~/Library/Audio/Plug-Ins/Components/${PROJECT_NAME}.component"
     )
     add_custom_command(TARGET ${PROJECT_NAME}_clap POST_BUILD
-        COMMAND ${CMAKE_COMMAND} -E echo "Installing ${CMAKE_BINARY_DIR}/${CMAKE_BUILD_TYPE}/${PROJECT_NAME}.clap to ~/Library/Audio/Plug-Ins/CLAP/"
-        COMMAND ${CMAKE_COMMAND} -E copy_directory "${CMAKE_BINARY_DIR}/${CMAKE_BUILD_TYPE}/${PROJECT_NAME}.clap" "~/Library/Audio/Plug-Ins/CLAP/${PROJECT_NAME}.clap"
+        COMMAND ${CMAKE_COMMAND} -E echo "Installing ${CMAKE_BINARY_DIR}/${PROJECT_NAME}.clap to ~/Library/Audio/Plug-Ins/CLAP/"
+        COMMAND ${CMAKE_COMMAND} -E copy_directory "${CMAKE_BINARY_DIR}/${PROJECT_NAME}.clap" "~/Library/Audio/Plug-Ins/CLAP/${PROJECT_NAME}.clap"
     )
     add_custom_command(TARGET ${PROJECT_NAME}_vst3 POST_BUILD
-        COMMAND ${CMAKE_COMMAND} -E echo "Installing ${CMAKE_BINARY_DIR}/${CMAKE_BUILD_TYPE}/${PROJECT_NAME}.vst3 to ~/Library/Audio/Plug-Ins/VST3/"
-        COMMAND ${CMAKE_COMMAND} -E copy_directory "${CMAKE_BINARY_DIR}/${CMAKE_BUILD_TYPE}/${PROJECT_NAME}.vst3" "~/Library/Audio/Plug-Ins/VST3/${PROJECT_NAME}.vst3"
+        COMMAND ${CMAKE_COMMAND} -E echo "Installing ${CMAKE_BINARY_DIR}/${PROJECT_NAME}.vst3 to ~/Library/Audio/Plug-Ins/VST3/"
+        COMMAND ${CMAKE_COMMAND} -E copy_directory "${CMAKE_BINARY_DIR}/${PROJECT_NAME}.vst3" "~/Library/Audio/Plug-Ins/VST3/${PROJECT_NAME}.vst3"
     )
 elseif(WIN32)
     add_library(${PROJECT_NAME}_plugin MODULE
@@ -321,9 +331,9 @@ elseif(WIN32)
         PDB_NAME ${PROJECT_NAME}_plugin
         )
 
-    set(PLUGIN_PATH "${CMAKE_BINARY_DIR}/${CMAKE_BUILD_TYPE}/${PROJECT_NAME}_plugin.dll")
+    set(PLUGIN_PATH "${CMAKE_BINARY_DIR}/${PROJECT_NAME}_plugin.dll")
     set(AAX_SYSTEM_PLUGINS_DIR "C:\\Program Files\\Common Files\\Avid\\Audio\\Plug-Ins")
-    set(VST3_BUILD_PATH ${CMAKE_BINARY_DIR}/${CMAKE_BUILD_TYPE}/${PROJECT_NAME}.vst3)
+    set(VST3_BUILD_PATH ${CMAKE_BINARY_DIR}/${PROJECT_NAME}.vst3)
     add_custom_command(TARGET ${PROJECT_NAME}_plugin POST_BUILD
         # https://steinbergmedia.github.io/vst3_dev_portal/pages/Technical+Documentation/Locations+Format/Plugin+Format.html
         COMMAND ${CMAKE_COMMAND} -E echo "Building VST3"
@@ -377,8 +387,8 @@ elseif(APPLE)
 
     configure_info_plist(${PROJECT_NAME}_standalone ${APP_BUNDLE_ID} "APPL" "app")
 
-    file(TOUCH_NOCREATE "${CMAKE_BINARY_DIR}/${CMAKE_BUILD_TYPE}/${PROJECT_NAME}.app/Contents/PkgInfo")
-    file(WRITE "${CMAKE_BINARY_DIR}/${CMAKE_BUILD_TYPE}/${PROJECT_NAME}.app/Contents/PkgInfo" "APPL????")
+    file(TOUCH_NOCREATE "${CMAKE_BINARY_DIR}/${PROJECT_NAME}.app/Contents/PkgInfo")
+    file(WRITE "${CMAKE_BINARY_DIR}/${PROJECT_NAME}.app/Contents/PkgInfo" "APPL????")
 elseif(EMSCRIPTEN)
     add_executable(${PROJECT_NAME}_standalone ${PLUGIN_SOURCES} modules/CPLUG/src/cplug_standalone_web.c)
     set_target_properties(${PROJECT_NAME}_standalone PROPERTIES SUFFIX ".html")
@@ -425,7 +435,7 @@ if (WIN32 AND CMAKE_BUILD_TYPE MATCHES Debug)
     add_executable(${PROJECT_NAME}_hotreload WIN32 modules/CPLUG/src/cplug_standalone_win.c src/logger.c)
     target_compile_definitions(${PROJECT_NAME}_hotreload PRIVATE
         HOTRELOAD_WATCH_DIR="${SOURCE_DIR_WIN}\\\\src"
-        HOTRELOAD_LIB_PATH="${BINARY_DIR_WIN}\\\\${CMAKE_BUILD_TYPE}\\\\${HOTRELOAD_LIB_NAME}.dll"
+        HOTRELOAD_LIB_PATH="${BINARY_DIR_WIN}\\\\${HOTRELOAD_LIB_NAME}.dll"
         HOTRELOAD_BUILD_COMMAND="cmake --build ${BINARY_DIR_WIN} --config Debug --target ${HOTRELOAD_LIB_NAME}"
         CPLUG_SHARED
         )
@@ -450,10 +460,8 @@ endif()
 if (NOT EMSCRIPTEN)
     if (CMAKE_BUILD_TYPE MATCHES Debug)
         set(WEB_PRESET WasmDebug)
-        set(WEB_CONFIG Debug)
     else()
         set(WEB_PRESET WasmRelease)
-        set(WEB_CONFIG Release)
     endif()
     set(WEB_BUILD_DIR "${PROJECT_SOURCE_DIR}/build/${WEB_PRESET}")
 
@@ -479,7 +487,7 @@ if (NOT EMSCRIPTEN)
 
     add_executable(${PROJECT_NAME}_web modules/CPLUG/example/web_server.c)
     target_compile_definitions(${PROJECT_NAME}_web PRIVATE
-        WEB_SERVE_ROOT="${WEB_BUILD_DIR}/${WEB_CONFIG}"
+        WEB_SERVE_ROOT="${WEB_BUILD_DIR}"
         WEB_SERVE_PAGE="${PROJECT_NAME}_standalone.html")
     if (WIN32)
         target_link_libraries(${PROJECT_NAME}_web PRIVATE ws2_32)

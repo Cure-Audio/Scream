@@ -123,8 +123,8 @@ cmake --build build
 The standalone also builds for the browser with [Emscripten](https://emscripten.org), drawing with WebGPU. Needs `EMSDK` set (run `emsdk_env`). The shader scripts above also generate the WGSL headers it uses.
 
 ```
-cmake -B build -G Ninja .
-cmake --build build --target Scream_web
+cmake --preset Debug
+cmake --build --preset Debug --target Scream_web
 ./build/Debug/Scream_web
 ```
 
