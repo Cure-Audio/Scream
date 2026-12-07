@@ -23,7 +23,8 @@
 #include <xhl/time.h>
 
 #ifdef CPLUG_BUILD_STANDALONE
-#include <pffft.c>
+#define XHL_FFT_IMPL
+#include <xhl/fft.h>
 #endif
 
 CFRunLoopTimerRef g_timer;

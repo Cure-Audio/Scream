@@ -22,7 +22,8 @@
 #include <xhl/time.h>
 
 #ifdef CPLUG_BUILD_STANDALONE
-#include <pffft.c>
+#define XHL_FFT_IMPL
+#include <xhl/fft.h>
 #endif
 
 static const UINT_PTR UNIQUE_INT_ID = (UINT_PTR)'CURE' | ((UINT_PTR)'SCRM' << 32);

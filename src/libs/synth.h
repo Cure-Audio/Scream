@@ -1,8 +1,9 @@
 #pragma once
 #include <math.h>
-#include <pffft.h>
 #include <stdbool.h>
+#include <stdint.h>
 #include <string.h>
+#include <xhl/fft.h>
 #include <xhl/maths.h>
 
 #include "../dsp.h"
@@ -47,16 +48,16 @@ typedef struct
     float freq_domain[WT_LEN];
 } Wavetable;
 
-static void wavetable_bandlimit(Wavetable* wt, PFFFT_Setup* fft, float* dst, float Hz, float sample_rate)
+static void wavetable_bandlimit(Wavetable* wt, void* fft, float* dst, float Hz, float sample_rate)
 {
     const float    bandlimit_bin_idx_f = xm_clampf(sample_rate / Hz + 1, 1, WT_LEN);
     const unsigned bandlimit_bin_idx   = (unsigned)bandlimit_bin_idx_f >> 1;
 
     {
-        float wt_freq_domain[2048];
+        XALIGN(XFFT_ALIGN) float wt_freq_domain[WT_LEN];
         memcpy(wt_freq_domain, wt->freq_domain, bandlimit_bin_idx * 2 * sizeof(float));
         memset(wt_freq_domain + bandlimit_bin_idx * 2, 0, (WT_LEN - bandlimit_bin_idx * 2) * sizeof(float));
-        pffft_transform_ordered(fft, wt_freq_domain, dst, NULL, PFFFT_BACKWARD);
+        xfft_inverse_auto(fft, wt_freq_domain, dst);
 
         const float gain = 0.25f / WT_LEN;
         for (int i = 0; i < WT_LEN; i++)
@@ -69,7 +70,7 @@ static void wavetable_bandlimit(Wavetable* wt, PFFFT_Setup* fft, float* dst, flo
     }
 }
 
-static void wavetable_set_saw(Wavetable* wt, PFFFT_Setup* fft)
+static void wavetable_set_saw(Wavetable* wt, void* fft)
 {
     const float inc = 2.0f / WT_LEN;
     for (int i = 0; i < WT_LEN; i++)
@@ -79,10 +80,10 @@ static void wavetable_set_saw(Wavetable* wt, PFFFT_Setup* fft)
         wt->time_domain[i] = sample;
     }
 
-    pffft_transform_ordered(fft, wt->time_domain, wt->freq_domain, NULL, PFFFT_FORWARD);
+    xfft_forward_auto(fft, wt->time_domain, wt->freq_domain);
 }
 
-static void wavetable_set_square(Wavetable* wt, PFFFT_Setup* fft)
+static void wavetable_set_square(Wavetable* wt, void* fft)
 {
     for (int i = 0; i < WT_LEN / 2; i++)
     {
@@ -93,7 +94,7 @@ static void wavetable_set_square(Wavetable* wt, PFFFT_Setup* fft)
         wt->time_domain[i] = 1;
     }
 
-    pffft_transform_ordered(fft, wt->time_domain, wt->freq_domain, NULL, PFFFT_FORWARD);
+    xfft_forward_auto(fft, wt->time_domain, wt->freq_domain);
 }
 
 static float wavetable_get_sample(const float* wt, float phase)
@@ -154,13 +155,13 @@ static void voice_init(Voice* voc, LinkedArena* arena)
     }
 
     xassert(voc->wavetable == NULL);
-    voc->wavetable = linked_arena_alloc(arena, sizeof(float) * WT_LEN);
+    voc->wavetable = linked_arena_alloc_aligned(arena, sizeof(float) * WT_LEN, XFFT_ALIGN);
 }
 
 static void voice_stop(Voice* voc) { adsr_set_stage(&voc->adsr, ADSR_RELEASE); }
 
 static void
-voice_start(Voice* voc, Wavetable* wt, PFFFT_Setup* fft, double sample_rate, float midi_note_num, SynthParams params)
+voice_start(Voice* voc, Wavetable* wt, void* fft, double sample_rate, float midi_note_num, SynthParams params)
 {
     // Tune oscillator
     {
@@ -294,9 +295,9 @@ enum
 
 typedef struct Synth
 {
-    PFFFT_Setup* fft11_plan;
-    Wavetable*   wt_saw;
-    Wavetable*   wt_square;
+    void*      fft11_plan;
+    Wavetable* wt_saw;
+    Wavetable* wt_square;
 
     float params[kSynthNumParams];
 
@@ -308,11 +309,13 @@ typedef struct Synth
 
 static void synth_init(Synth* s, LinkedArena* arena)
 {
-    s->fft11_plan = pffft_new_setup(2048, PFFFT_REAL);
-    s->wt_saw     = linked_arena_alloc(arena, sizeof(*s->wt_saw));
-    s->wt_square  = linked_arena_alloc(arena, sizeof(*s->wt_square));
-    xassert(((long long)s->wt_saw & 0xf) == 0);
-    xassert(((long long)s->wt_square & 0xf) == 0);
+    void* fft_mem = linked_arena_alloc_aligned(arena, xfft_mem_size_auto(WT_LEN), XFFT_ALIGN);
+    s->fft11_plan = xfft_init_auto(fft_mem, WT_LEN);
+    s->wt_saw     = linked_arena_alloc_aligned(arena, sizeof(*s->wt_saw), XFFT_ALIGN);
+    s->wt_square  = linked_arena_alloc_aligned(arena, sizeof(*s->wt_square), XFFT_ALIGN);
+    xassert(s->fft11_plan != NULL);
+    xassert(((uintptr_t)s->wt_saw & (XFFT_ALIGN - 1)) == 0);
+    xassert(((uintptr_t)s->wt_square & (XFFT_ALIGN - 1)) == 0);
     wavetable_set_saw(s->wt_saw, s->fft11_plan);
     wavetable_set_square(s->wt_square, s->fft11_plan);
 
@@ -344,7 +347,8 @@ static void synth_init(Synth* s, LinkedArena* arena)
     }
 }
 
-static void synth_deinit(Synth* s) { pffft_destroy_setup(s->fft11_plan); }
+// The plan lives in the arena
+static void synth_deinit(Synth* s) { s->fft11_plan = NULL; }
 
 static void synth_prepare(Synth* s, double sample_rate)
 {
