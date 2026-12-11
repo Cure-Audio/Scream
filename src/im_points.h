@@ -11,8 +11,8 @@ enum
 {
     // Hard cap on points (main_points). The GUI refuses edits that would go over it
     IMP_MAX_POINTS = 512,
-    // Most points one edit can add (a cosine shape)
-    IMP_MAX_POINTS_PER_EDIT = 8,
+    // Most points one shape edit can add (a cosine hill: 9 inner points + up to 4 at the grid boundaries)
+    IMP_MAX_POINTS_PER_EDIT = 13,
 
     IMP_DEFAULT_SKEW_DRAG_RANGE           = 250,
     IMP_DEFAULT_POINT_DRAG_ERASE_DISTANCE = 24,
@@ -31,7 +31,9 @@ typedef enum IMPShapeType
     IMP_SHAPE_COSINE_ASC,
     IMP_SHAPE_COSINE_DESC,
     IMP_SHAPE_TRIANGLE_UP,
-    IMP_SHAPE_TRIANGLE_DOWN,
+    IMP_SHAPE_COSINE_UP,
+    IMP_SHAPE_RANDOM,
+    IMP_SHAPE_FREEDRAW,
     IMP_SHAPE_COUNT,
 } IMPShapeType;
 
@@ -54,6 +56,24 @@ typedef struct IMPointsLineCache
     size_t                     num_y_values;
     float                      y_values[];
 } IMPointsLineCache;
+
+// Raw mouse-drag samples for IMP_SHAPE_FREEDRAW, relative to IMPointsData.area (x = mouse.x - area.x). Sorted
+// ascending by x, with unique x values.
+// x is signed & isn't wrapped to the grid width while recording, so dragging past the left/right edge keeps recording
+// (going negative or past the grid width). It's folded back into the grid when the points are read out. y is clamped,
+// there's no vertical wraparound
+typedef struct IMFreedrawPoint
+{
+    int16_t  x;
+    uint16_t y;
+} IMFreedrawPoint;
+typedef struct IMFreedrawArray
+{
+    int             num_points;
+    int             win_lo;
+    int             win_hi;
+    IMFreedrawPoint points[4096];
+} IMFreedrawArray;
 
 typedef struct IMPointsData
 {
@@ -88,6 +108,17 @@ typedef struct IMPointsData
     int selected_point_idx;
 
     unsigned uid_grid;
+
+    // IMP_SHAPE_RANDOM: the grid column we last rolled a shape for, and the shape rolled, so moving within the same
+    // column doesn't roll again
+    int          random_shape_grid_idx; // -1 = none rolled yet
+    IMPShapeType random_shape_current;
+    uint32_t     random_state;
+
+    // IMP_SHAPE_FREEDRAW: raw mouse samples, simplified into points/skew_points every frame while dragging
+    IMFreedrawArray freedraw_points;
+    xvec2f          freedraw_last_mouse; // window space, only valid while dragging
+    bool            freedraw_dragging;
 
     size_t             line_cache_cap_bytes;
     IMPointsLineCache* line_cache;
@@ -156,6 +187,7 @@ static void imp_reload(IMPointsData* imp)
 {
     imp->main_points_valid = false;
     imp->points_valid      = false;
+    imp->freedraw_dragging = false;
 }
 
 static void imp_copy(IMPointsData* a, IMPointsData* b)
@@ -173,6 +205,8 @@ static void imp_init(IMPointsData* imp, unsigned uid_points, unsigned uid_skew_p
     imp->uid_points      = uid_points;
     imp->uid_skew_points = uid_skew_points;
     imp->uid_grid        = uid_grid;
+
+    imp->random_shape_grid_idx = -1;
 }
 
 void imp_deinit(IMPointsData*);

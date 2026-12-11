@@ -6,6 +6,7 @@
 #include <xhl/alloc.h>
 #include <xhl/debug.h>
 #include <xhl/maths.h>
+#include <xhl/time.h>
 #include <xvg.h>
 
 // TODO: a block allocator would be really nice for all of these points arrays.
@@ -20,6 +21,210 @@ void imp_deinit(IMPointsData* imp)
     xarr_free(imp->points_copy);
     xarr_free(imp->skew_points_copy);
     xfree(imp->line_cache);
+}
+
+// xorshift32. Seeded on first use
+static float _imp_random_next(IMPointsData* imp)
+{
+    uint32_t x = imp->random_state;
+    if (x == 0)
+    {
+        uint64_t now = xtime_now_ns();
+        x            = (uint32_t)(now ^ (now >> 32)) | 1;
+    }
+    x                 ^= x << 13;
+    x                 ^= x >> 17;
+    x                 ^= x << 5;
+    imp->random_state  = x;
+    return (float)(x >> 8) / (float)(1 << 24); // 0-1, excluding 1
+}
+
+typedef struct imp_rdp_point
+{
+    float x;
+    float y;
+    int   next_idx;
+} imp_rdp_point;
+
+// Ramer-Douglas-Peucker line simplification over a linked list of points. Index 0 is unused & marks the end of the
+// list. Removed points are unlinked
+static void _imp_ramer_douglas_peucker(imp_rdp_point* points, int begin_idx, int end_idx, float epsilon)
+{
+    xassert(points != NULL);
+    xassert(epsilon > 0);
+    xassert(begin_idx != 0);
+    xassert(end_idx != 0);
+    xassert(begin_idx != end_idx);
+    xassert(points[begin_idx].next_idx != 0);
+
+    if (points[begin_idx].next_idx == end_idx)
+        return;
+
+    const float dx    = points[end_idx].x - points[begin_idx].x;
+    const float dy    = points[end_idx].y - points[begin_idx].y;
+    const float denom = sqrtf(dx * dx + dy * dy);
+
+    int   i    = points[begin_idx].next_idx;
+    int   imax = begin_idx;
+    float d, dmax = 0;
+
+    while (i != end_idx)
+    {
+        // Perpendicular distance, without the denominator. We only need the max here
+        d = fabsf(dx * (points[begin_idx].y - points[i].y) - dy * (points[begin_idx].x - points[i].x));
+
+        if (d > dmax)
+        {
+            imax = i;
+            dmax = d;
+        }
+
+        i = points[i].next_idx;
+    }
+
+    xassert(denom > 0);
+    dmax /= denom;
+    if (dmax > epsilon)
+    {
+        _imp_ramer_douglas_peucker(points, begin_idx, imax, epsilon);
+        _imp_ramer_douglas_peucker(points, imax, end_idx, epsilon);
+    }
+    else
+    {
+        // Remove the points in between
+        points[begin_idx].next_idx = end_idx;
+    }
+}
+
+// Rounds towards negative infinity, unlike C's '/'
+static inline int _imp_floordiv(int a, int b)
+{
+    int q = a / b;
+    int r = a % b;
+    return (r != 0 && ((r < 0) != (b < 0))) ? q - 1 : q;
+}
+// Folds a raw x (possibly negative, possibly >= w) into [0, w)
+static inline int _imp_freedraw_fold(int x, int w) { return x - _imp_floordiv(x, w) * w; }
+
+// First index with x >= min_x_to_keep in an ascending array
+static int _imp_freedraw_find_trim_index(const IMFreedrawPoint* points, int num, int min_x_to_keep)
+{
+    int lo = 0, hi = num;
+    while (lo < hi)
+    {
+        int mid = (lo + hi) / 2;
+        if (points[mid].x < min_x_to_keep)
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+    return lo;
+}
+
+// Inserts a sample at x, keeping the array sorted & unique by x. Moving back over an x already drawn overwrites its y
+static void _imp_freedraw_upsert(IMFreedrawArray* arr, int16_t x, uint16_t y, int w)
+{
+    int lo = 0, hi = arr->num_points;
+    while (lo < hi)
+    {
+        int mid = (lo + hi) / 2;
+        if (arr->points[mid].x < x)
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+
+    // Move the trailing window with the position being drawn right now. Going back over x already inside the window
+    // leaves it alone, so reversing direction mid-stroke keeps what was just drawn
+    if (arr->num_points == 0)
+    {
+        arr->win_lo = x;
+        arr->win_hi = x;
+    }
+    else if (x > arr->win_hi)
+    {
+        arr->win_hi = x;
+        arr->win_lo = xm_maxi(arr->win_lo, x - (w - 1));
+    }
+    else if (x < arr->win_lo)
+    {
+        arr->win_lo = x;
+        arr->win_hi = xm_mini(arr->win_hi, x + (w - 1));
+    }
+
+    if (lo < arr->num_points && arr->points[lo].x == x)
+    {
+        arr->points[lo].y = y;
+        return;
+    }
+
+    if (arr->num_points >= ARRLEN(arr->points))
+    {
+        xassert(false);
+        return;
+    }
+
+    IMFreedrawPoint* dst    = arr->points + lo + 1;
+    IMFreedrawPoint* src    = arr->points + lo;
+    size_t           offset = sizeof(arr->points[0]) * (arr->num_points - lo);
+    memmove(dst, src, offset);
+
+    arr->points[lo].x  = x;
+    arr->points[lo].y  = y;
+    arr->num_points   += 1;
+
+    if (arr->num_points == ARRLEN(arr->points))
+    {
+        // Full. Drop samples more than a grid width away from x
+        // The extra 32px avoids off by one errors when dragging right
+        const int x_high   = x + w + 32;
+        const int x_low    = x - w - 32;
+        int       idx_low  = 0;
+        int       idx_high = 0;
+        while (idx_low < arr->num_points && arr->points[idx_low].x < x_low)
+            idx_low++;
+        idx_high = idx_low;
+        while (idx_high < arr->num_points && arr->points[idx_high].x < x_high)
+            idx_high++;
+        xassert(idx_high <= arr->num_points);
+        arr->num_points = idx_high;
+
+        xassert(idx_low <= arr->num_points);
+        memmove(arr->points, arr->points + idx_low, (arr->num_points - idx_low) * sizeof(arr->points[0]));
+        arr->num_points -= idx_low;
+    }
+    xassert(arr->num_points < ARRLEN(arr->points));
+}
+
+// Records every x between the last sample & this one, so fast mouse movement doesn't leave gaps.
+// x isn't clamped or wrapped here (see IMFreedrawPoint)
+static void _imp_freedraw_record(IMPointsData* imp, xvec2f from, xvec2f to)
+{
+    int x0 = (int)floorf(from.x - imp->area.x);
+    int x1 = (int)floorf(to.x - imp->area.x);
+    int y0 = (int)floorf(from.y - imp->area.y);
+    int y1 = (int)floorf(to.y - imp->area.y);
+
+    int step = x1 >= x0 ? 1 : -1;
+    int dx   = (x1 - x0) * step;
+
+    const int w = (int)(imp->area.r - imp->area.x);
+
+    // Trimming a full array keeps 2 grid widths of samples (see _imp_freedraw_upsert()), so it must hold more than that
+    xassert(w * 2 + 64 < ARRLEN(imp->freedraw_points.points));
+
+    for (int x = x0;; x += step)
+    {
+        float amt = dx == 0 ? 1.0f : (float)((x - x0) * step) / (float)dx;
+        int   y   = (int)(y0 + amt * (y1 - y0) + 0.5f);
+
+        int16_t  sx = (int16_t)xm_clampi(x, INT16_MIN, INT16_MAX);
+        uint16_t uy = (uint16_t)xm_clampi(y, 0, 0xFFFF);
+        _imp_freedraw_upsert(&imp->freedraw_points, sx, uy, w);
+
+        if (x == x1)
+            break;
+    }
 }
 
 void imp_clear_selection(IMPointsData* imp)
@@ -223,13 +428,98 @@ void _imp_save_selection_to_copy(IMPointsData* imp)
     xarr_copy(imp->selected_point_indexes, imp->selected_point_indexes_copy);
 }
 
+void _imp_handle_freedraw(IMPointsData* imp, imgui_pt pos, bool is_drag_start)
+{
+    // x isn't clamped, so dragging past the left/right edge wraps around to the other side. y is clamped
+    xvec2f from;
+    xvec2f to;
+    to.x = pos.x;
+    to.y = xm_clampf(pos.y, imp->area.y, imp->area.b);
+
+    if (is_drag_start)
+    {
+        imp->freedraw_points.num_points = 0;
+        imp->freedraw_points.win_lo     = 0;
+        imp->freedraw_points.win_hi     = 0;
+        imp->freedraw_dragging          = true;
+
+        imp->selection_start.u64 = 0;
+        imp->selection_end.u64   = 0;
+        imp_clear_selection(imp);
+
+        _imp_save_points_to_copy(imp);
+        _imp_save_skew_points_to_copy(imp);
+
+        from = to;
+    }
+    else
+    {
+        from = imp->freedraw_last_mouse;
+    }
+    _imp_freedraw_record(imp, from, to);
+
+    imp->freedraw_last_mouse = to;
+}
+
+// Inserts the inner points & skews of a cosine curve spanning x_lo to x_hi, going from y_lo to y_hi when ascending,
+// or y_hi to y_lo when descending.
+// Approximation for a descending cosine shape:
+// x = (1 / 7), y = 0.95, skew = 0.731994
+// x = 0.3333,  y = 0.75, skew = 0.56
+// x = 0.6666,  y = 0.25, skew = 0
+// x = (6 / 7), y = 0.05, skew = 0.44
+// x = 1,       y = 0,    skew = 1 - 0.731994
+static void _imp_insert_cosine_segment(
+    IMPointsData* imp,
+    float         x_lo,
+    float         x_hi,
+    float         y_lo,
+    float         y_hi,
+    bool          ascending,
+    int*          left_idx)
+{
+    xvec2f pts[] = {
+        {(1.0f / 7.0f), 0.95f},
+        {(1.0f / 3.0f), 0.75f},
+        {(2.0f / 3.0f), 0.25f},
+        {(6.0f / 7.0f), 0.05f},
+    };
+    float skews[] = {
+        0.731994f,
+        0.56,
+        0.5,
+        0.46,
+        1 - 0.731994,
+    };
+    _Static_assert(ARRLEN(pts) == ARRLEN(skews) - 1, "");
+    if (ascending)
+    {
+        for (int i = 0; i < ARRLEN(pts); i++)
+            pts[i].y = 1 - pts[i].y;
+        for (int i = 0; i < ARRLEN(skews); i++)
+            skews[i] = 1 - skews[i];
+    }
+
+    for (int i = 0; i < ARRLEN(pts); i++)
+    {
+        xvec2f* pt = pts + i;
+        pt->x      = xm_lerpf(pt->x, x_lo, x_hi);
+        pt->y      = xm_lerpf(pt->y, y_lo, y_hi);
+        _imp_insert_point(imp, *pt, *left_idx + 1);
+        _imp_update_skew_point(imp, *left_idx, skews[i]);
+        (*left_idx)++;
+    }
+    _imp_update_skew_point(imp, *left_idx, skews[ARRLEN(skews) - 1]);
+}
+
 void _imp_drag_and_draw(
     IMPointsData* imp,
     imgui_pt      pos,
     bool          snap_to_grid,
     IMPShapeType  selected_shape,
     int           num_grid_x,
-    int           num_grid_y)
+    int           num_grid_y,
+    bool          is_drag_start)
 {
     xassert(selected_shape >= 0 && selected_shape < IMP_SHAPE_COUNT);
 
@@ -269,12 +559,42 @@ void _imp_drag_and_draw(
 
     y = xm_clampf(y, imp->area.y, imp->area.b);
 
+    if (selected_shape == IMP_SHAPE_RANDOM)
+    {
+        static const IMPShapeType random_shape_pool[] = {
+            IMP_SHAPE_FLAT,
+            IMP_SHAPE_LINEAR_ASC,
+            IMP_SHAPE_LINEAR_DESC,
+            IMP_SHAPE_CONCAVE_ASC,
+            IMP_SHAPE_CONCAVE_DESC,
+            IMP_SHAPE_CONVEX_ASC,
+            IMP_SHAPE_CONVEX_DESC,
+            IMP_SHAPE_COSINE_ASC,
+            IMP_SHAPE_COSINE_DESC,
+            IMP_SHAPE_TRIANGLE_UP,
+            IMP_SHAPE_COSINE_UP,
+        };
+
+        // Roll a new shape when entering a new grid column, and on every new stroke
+        if (is_drag_start || grid_idx_left != imp->random_shape_grid_idx)
+        {
+            int idx = (int)(_imp_random_next(imp) * ARRLEN(random_shape_pool));
+            idx     = xm_mini(idx, ARRLEN(random_shape_pool) - 1);
+
+            imp->random_shape_current  = random_shape_pool[idx];
+            imp->random_shape_grid_idx = grid_idx_left;
+        }
+        selected_shape = imp->random_shape_current;
+    }
+
     // New points at grid boundary
     float pt_y_left = y, pt_y_right = y;
     switch (selected_shape)
     {
     case IMP_SHAPE_POINT:
     case IMP_SHAPE_FLAT:
+    case IMP_SHAPE_RANDOM:
+    case IMP_SHAPE_FREEDRAW:
         break;
     case IMP_SHAPE_LINEAR_ASC:
     case IMP_SHAPE_CONVEX_ASC:
@@ -290,12 +610,9 @@ void _imp_drag_and_draw(
         break;
 
     case IMP_SHAPE_TRIANGLE_UP:
+    case IMP_SHAPE_COSINE_UP:
         pt_y_left  = imp->area.b;
         pt_y_right = imp->area.b;
-        break;
-    case IMP_SHAPE_TRIANGLE_DOWN:
-        pt_y_left  = imp->area.y;
-        pt_y_right = imp->area.y;
         break;
     case IMP_SHAPE_COUNT:
         xassert(false);
@@ -450,7 +767,7 @@ void _imp_drag_and_draw(
         _imp_update_skew_point(imp, left_idx, 0.15);
     }
 
-    if (selected_shape == IMP_SHAPE_TRIANGLE_UP || selected_shape == IMP_SHAPE_TRIANGLE_DOWN)
+    if (selected_shape == IMP_SHAPE_TRIANGLE_UP)
     {
         xvec2f pt = {boundary_left + x_inc * 0.5f, y};
         _imp_insert_point(imp, pt, left_idx + 1);
@@ -460,48 +777,21 @@ void _imp_drag_and_draw(
 
     if (selected_shape == IMP_SHAPE_COSINE_ASC || selected_shape == IMP_SHAPE_COSINE_DESC)
     {
-        // Approximation for a descening cosing shape
-        // x = (1 / 7), y = 0.95, skew = 0.731994
-        // x = 0.3333,  y = 0.75, skew = 0.56
-        // x = 0.6666,  y = 0.25, skew = 0
-        // x = (6 / 7), y = 0.05, skew = 0.44
-        // x = 1,       y = 0,    skew = 1 - 0.731994
-        xvec2f pts[] = {
-            {(1.0f / 7.0f), 0.95f},
-            {(1.0f / 3.0f), 0.75f},
-            {(2.0f / 3.0f), 0.25f},
-            {(6.0f / 7.0f), 0.05f},
-        };
-        float skews[] = {
-            0.731994f,
-            0.56,
-            0.5,
-            0.46,
-            1 - 0.731994,
-        };
-        _Static_assert(ARRLEN(pts) == ARRLEN(skews) - 1, "");
-        if (selected_shape == IMP_SHAPE_COSINE_ASC)
-        {
-            for (int i = 0; i < ARRLEN(pts); i++)
-            {
-                xvec2f* pt = pts + i;
-                pt->y      = 1 - pt->y;
-            }
-            for (int i = 0; i < ARRLEN(skews); i++)
-                skews[i] = 1 - skews[i];
-        }
+        bool ascending = selected_shape == IMP_SHAPE_COSINE_ASC;
+        _imp_insert_cosine_segment(imp, boundary_left, boundary_right, imp->area.b, y, ascending, &left_idx);
+    }
 
-        for (int i = 0; i < ARRLEN(pts); i++)
-        {
-            xvec2f* pt = pts + i;
-            pt->x      = xm_lerpf(pt->x, boundary_left, boundary_right);
-            pt->y      = xm_lerpf(pt->y, imp->area.b, y);
-            _imp_insert_point(imp, *pt, left_idx + 1);
-            _imp_update_skew_point(imp, left_idx, skews[i]);
-            num_points++;
-            left_idx++;
-        }
-        _imp_update_skew_point(imp, left_idx, skews[ARRLEN(skews) - 1]);
+    if (selected_shape == IMP_SHAPE_COSINE_UP)
+    {
+        float mid_x = (boundary_left + boundary_right) * 0.5f;
+
+        _imp_insert_cosine_segment(imp, boundary_left, mid_x, imp->area.b, y, true, &left_idx);
+
+        xvec2f pt = {mid_x, y};
+        _imp_insert_point(imp, pt, left_idx + 1);
+        left_idx++;
+
+        _imp_insert_cosine_segment(imp, mid_x, boundary_right, imp->area.b, y, false, &left_idx);
     }
 
     _imp_save_points_to_copy(imp);
@@ -667,6 +957,7 @@ void imp_handle_point_events(IMPointsFrameContext* fstate, int num_grid_x, int n
                         const float clamp_range_l = range_l + IMP_DEFAULT_POINT_DRAG_ERASE_DISTANCE;
                         const float clamp_range_r = range_r - IMP_DEFAULT_POINT_DRAG_ERASE_DISTANCE;
 
+                        LINKED_ARENA_AUTORELEASE_BEGIN(fstate->arena, arena_top);
                         float* skew_amts = linked_arena_alloc(fstate->arena, sizeof(*skew_amts) * num_points);
 
                         int npoints             = 0;
@@ -759,7 +1050,7 @@ void imp_handle_point_events(IMPointsFrameContext* fstate, int num_grid_x, int n
                         xarr_header(imp->points)->length      = npoints;
                         xarr_header(imp->skew_points)->length = npoints - 1;
 
-                        linked_arena_release(fstate->arena, skew_amts);
+                        LINKED_ARENA_AUTORELEASE_END(fstate->arena, arena_top);
                     }
                 }
                 else if (num_selected > 1)
@@ -926,8 +1217,15 @@ void imp_handle_grid_events(
         {
             im->left_click_counter = 0;
 
-            const bool snap_to_grid = im->frame.modifiers_mouse_down & PW_MOD_PLATFORM_KEY_ALT;
-            _imp_drag_and_draw(imp, pos, snap_to_grid, selected_shape, num_grid_x, num_grid_y);
+            if (selected_shape == IMP_SHAPE_FREEDRAW)
+            {
+                _imp_handle_freedraw(imp, pos, true);
+            }
+            else
+            {
+                const bool snap_to_grid = im->frame.modifiers_mouse_down & PW_MOD_PLATFORM_KEY_ALT;
+                _imp_drag_and_draw(imp, pos, snap_to_grid, selected_shape, num_grid_x, num_grid_y, true);
+            }
 
             fstate->should_update_main_points_with_points = true;
             fstate->should_update_cached_path             = true;
@@ -986,6 +1284,13 @@ void imp_handle_grid_events(
     {
         imp->selection_start.u64 = 0;
         imp->selection_end.u64   = 0;
+
+        if (imp->freedraw_dragging)
+        {
+            _imp_save_points_to_copy(imp);
+            _imp_save_skew_points_to_copy(imp);
+        }
+        imp->freedraw_dragging = false;
     }
     if (events & IMGUI_EVENT_DRAG_MOVE)
     {
@@ -997,8 +1302,15 @@ void imp_handle_grid_events(
 
         if (should_draw_shape)
         {
-            const bool snap_to_grid = im->frame.modifiers_mouse_move & PW_MOD_PLATFORM_KEY_ALT;
-            _imp_drag_and_draw(imp, pos, snap_to_grid, selected_shape, num_grid_x, num_grid_y);
+            if (selected_shape == IMP_SHAPE_FREEDRAW)
+            {
+                _imp_handle_freedraw(imp, pos, false);
+            }
+            else
+            {
+                const bool snap_to_grid = im->frame.modifiers_mouse_move & PW_MOD_PLATFORM_KEY_ALT;
+                _imp_drag_and_draw(imp, pos, snap_to_grid, selected_shape, num_grid_x, num_grid_y, false);
+            }
 
             fstate->should_update_main_points_with_points = true;
             fstate->should_update_cached_path             = true;
@@ -1057,7 +1369,12 @@ void imp_handle_grid_events(
     {
         pw_set_mouse_cursor(fstate->pw, PW_CURSOR_DEFAULT);
     }
+}
 
+// Syncs main_points (normalised) from points (window space)
+static void _imp_sync_main_points_with_points(IMPointsFrameContext* fstate)
+{
+    IMPointsData* imp = fstate->imp;
     if (fstate->should_update_main_points_with_points)
     {
         fstate->should_update_audio_points_with_main_points = true;
@@ -1219,6 +1536,210 @@ void imp_sync_main_points(IMPointsData* imp, const xvec3f* src_points, uint32_t 
     }
 }
 
+// Simplifies the freedraw samples & splices them into the points saved at the start of the stroke
+static void _imp_construct_freedraw_points(IMPointsFrameContext* fstate)
+{
+    IMPointsData* imp = fstate->imp;
+
+    const IMFreedrawPoint* raw_pts = imp->freedraw_points.points;
+    int                    raw_num = imp->freedraw_points.num_points;
+    if (raw_num < 2)
+        return;
+
+    const int w = (int)(imp->area.r - imp->area.x);
+    xassert(w > 0);
+
+    int raw_min = raw_pts[0].x;
+    int raw_max = raw_pts[raw_num - 1].x;
+
+    // Once the stroke covers a full grid width or more, only the latest grid width still counts, as everything before
+    // it has been drawn over. Restricting to the trailing window keeps the span below w for the folding below
+    if (raw_max - raw_min >= w)
+    {
+        int lo   = _imp_freedraw_find_trim_index(raw_pts, raw_num, imp->freedraw_points.win_lo);
+        int hi   = _imp_freedraw_find_trim_index(raw_pts, raw_num, imp->freedraw_points.win_hi + 1);
+        raw_pts += lo;
+        raw_num  = hi - lo;
+        if (raw_num < 2)
+            return;
+        raw_min = raw_pts[0].x;
+        raw_max = raw_pts[raw_num - 1].x;
+    }
+
+    LinkedArena* arena = fstate->arena;
+    LINKED_ARENA_AUTORELEASE_BEGIN(arena, arena_top);
+
+    // Index 0 marks the end of the list
+    imp_rdp_point* rdp = linked_arena_alloc(arena, sizeof(*rdp) * (raw_num + 1));
+    memset(rdp, 0, sizeof(rdp[0]));
+    for (int i = 0; i < raw_num; i++)
+    {
+        imp_rdp_point* pt = rdp + i + 1;
+
+        pt->x        = imp->area.x + raw_pts[i].x;
+        pt->y        = imp->area.y + raw_pts[i].y;
+        pt->next_idx = i + 2;
+    }
+    rdp[raw_num].next_idx = 0;
+
+    // Simplification tolerance, in pixels
+    const float RDP_EPSILON_PX = 2.0f;
+    _imp_ramer_douglas_peucker(rdp, 1, raw_num, RDP_EPSILON_PX);
+
+    // Simplified points, folded into the grid. The raw x is kept to find where a wrapped stroke crosses the edge
+    xvec2f* rdp_pts   = linked_arena_alloc(arena, sizeof(*rdp_pts) * raw_num);
+    int*    rdp_raw_x = linked_arena_alloc(arena, sizeof(*rdp_raw_x) * raw_num);
+    int     M         = 0;
+    for (int idx = 1; idx != 0 && M < raw_num; idx = rdp[idx].next_idx)
+    {
+        int raw_x    = (int)lroundf(rdp[idx].x - imp->area.x);
+        rdp_raw_x[M] = raw_x;
+        rdp_pts[M].x = imp->area.x + _imp_freedraw_fold(raw_x, w);
+        rdp_pts[M].y = rdp[idx].y;
+        M++;
+    }
+
+    // points_copy is the backup from the start of the stroke. The last point copies the first
+    const int     real_count = (int)xarr_len(imp->points_copy) - 1;
+    const xvec2f* src_pts    = imp->points_copy;
+    const int     points_cap = IMP_MAX_POINTS;
+
+    xvec2f* new_points     = linked_arena_alloc(arena, sizeof(*new_points) * (points_cap + 1));
+    int*    new_src        = linked_arena_alloc(arena, sizeof(*new_src) * (points_cap + 1)); // points_copy idx, or -1
+    int     new_num_points = 0;
+
+    const int bucket_lo = _imp_freedraw_fold(raw_min, w);
+    const int bucket_hi = _imp_freedraw_fold(raw_max, w);
+
+    if (M >= 1 && bucket_lo <= bucket_hi)
+    {
+        // The stroke doesn't cross the left/right edge
+        const float left_bound_x  = imp->area.x + bucket_lo;
+        const float right_bound_x = imp->area.x + bucket_hi;
+
+        int i = 0;
+        // Existing points left of the stroke
+        while (i < real_count && src_pts[i].x < left_bound_x && new_num_points < points_cap)
+        {
+            new_points[new_num_points] = src_pts[i];
+            new_src[new_num_points]    = i;
+            new_num_points++;
+            i++;
+        }
+        // The stroke
+        for (int j = 0; j < M && new_num_points < points_cap; j++)
+        {
+            new_points[new_num_points] = rdp_pts[j];
+            new_src[new_num_points]    = -1;
+            new_num_points++;
+        }
+        // Existing points under the stroke are replaced
+        while (i < real_count && src_pts[i].x <= right_bound_x)
+            i++;
+        // Existing points right of the stroke
+        while (i < real_count && new_num_points < points_cap)
+        {
+            new_points[new_num_points] = src_pts[i];
+            new_src[new_num_points]    = i;
+            new_num_points++;
+            i++;
+        }
+    }
+    else if (M >= 1)
+    {
+        // The stroke crosses the left/right edge. It covers the right end of the grid, then wraps to the left end.
+        // Split the stroke where it wraps, and keep the untouched middle of the existing points in between
+        const int wrap_x = (_imp_floordiv(raw_min, w) + 1) * w;
+        int       split  = M;
+        for (int j = 0; j < M; j++)
+        {
+            if (rdp_raw_x[j] >= wrap_x)
+            {
+                split = j;
+                break;
+            }
+        }
+
+        const float middle_lo_x = imp->area.x + bucket_hi;
+        const float middle_hi_x = imp->area.x + bucket_lo;
+
+        // Left end of the grid
+        for (int j = split; j < M && new_num_points < points_cap; j++)
+        {
+            new_points[new_num_points] = rdp_pts[j];
+            new_src[new_num_points]    = -1;
+            new_num_points++;
+        }
+        // Untouched middle
+        for (int i = 0; i < real_count && new_num_points < points_cap; i++)
+        {
+            float x = src_pts[i].x;
+            if (x > middle_lo_x && x < middle_hi_x)
+            {
+                new_points[new_num_points] = src_pts[i];
+                new_src[new_num_points]    = i;
+                new_num_points++;
+            }
+        }
+        // Right end of the grid
+        for (int j = 0; j < split && new_num_points < points_cap; j++)
+        {
+            new_points[new_num_points] = rdp_pts[j];
+            new_src[new_num_points]    = -1;
+            new_num_points++;
+        }
+    }
+
+    // There must always be a point at x = 0. A wrapped stroke can simplify away the sample that landed there, as it's
+    // in the middle of the stroke once folded. Add it back, interpolated across the wrap from the last point
+    if (new_num_points >= 1 && new_points[0].x > imp->area.x + 0.5f && new_num_points < points_cap)
+    {
+        const xvec2f a = new_points[new_num_points - 1]; // near area.r
+        const xvec2f b = new_points[0];
+
+        const float dist_a_to_edge = imp->area.r - a.x;
+        const float dist_edge_to_b = b.x - imp->area.x;
+        const float t              = dist_a_to_edge / (dist_a_to_edge + dist_edge_to_b);
+        const float y0             = a.y + t * (b.y - a.y);
+
+        memmove(new_points + 1, new_points, sizeof(new_points[0]) * new_num_points);
+        memmove(new_src + 1, new_src, sizeof(new_src[0]) * new_num_points);
+        new_points[0] = (xvec2f){imp->area.x, y0};
+        new_src[0]    = -1;
+        new_num_points++;
+    }
+
+    if (new_num_points >= 1)
+    {
+        // The last point copies the first
+        new_points[new_num_points] = (xvec2f){imp->area.r, new_points[0].y};
+
+        xarr_setlen(imp->points, new_num_points + 1);
+        memcpy(imp->points, new_points, sizeof(new_points[0]) * (new_num_points + 1));
+
+        xarr_setlen(imp->skew_points, new_num_points);
+        for (int k = 0; k < new_num_points; k++)
+        {
+            // Segments between 2 neighbouring existing points keep their skew. Segments touching the stroke are linear
+            bool keep_original_skew = new_src[k] >= 0 && k + 1 < new_num_points && new_src[k + 1] == new_src[k] + 1;
+            if (keep_original_skew)
+            {
+                imp->skew_points[k] = imp->skew_points_copy[new_src[k]];
+            }
+            else
+            {
+                imp->skew_points[k].x = (new_points[k].x + new_points[k + 1].x) * 0.5f;
+                imp->skew_points[k].y = (new_points[k].y + new_points[k + 1].y) * 0.5f;
+            }
+        }
+
+        fstate->should_update_main_points_with_points = true;
+        fstate->should_update_cached_path             = true;
+    }
+
+    LINKED_ARENA_AUTORELEASE_END(arena, arena_top);
+}
+
 void imp_run(
     IMPointsFrameContext* fstate,
     imgui_rect            selection_area,
@@ -1320,6 +1841,11 @@ void imp_run(
         imp_handle_point_events(fstate, num_grid_x, num_grid_y);
 
     imp_handle_grid_events(fstate, selection_area, num_grid_x, num_grid_y, current_shape);
+
+    if (current_shape == IMP_SHAPE_FREEDRAW && imp->freedraw_dragging)
+        _imp_construct_freedraw_points(fstate);
+
+    _imp_sync_main_points_with_points(fstate);
 
     if (fstate->should_update_cached_path)
     {
@@ -1470,7 +1996,6 @@ void imp_run(
             skew_pt++;
         }
     }
-
 }
 
 void imp_render_y_values(const IMPointsData* imp, float* buffer, size_t bufferlen, float y_range_min, float y_range_max)
