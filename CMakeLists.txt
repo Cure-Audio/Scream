@@ -24,6 +24,7 @@ set(PRODUCT_COPYRIGHT ${COMPANY_NAME})
 set(AUV2_BUNDLE_ID "com.cureaudio.scream.auv2")
 set(CLAP_BUNDLE_ID "com.cureaudio.scream.clap")
 set(VST3_BUNDLE_ID "com.cureaudio.scream.vst3")
+set(AAX_BUNDLE_ID "com.cureaudio.scream.aax")
 set(APP_BUNDLE_ID "com.cureaudio.scream.app")
 # Full list of AU types & tags here:
 # https://developer.apple.com/library/archive/documentation/General/Conceptual/ExtensibilityPG/AudioUnit.html
@@ -175,8 +176,9 @@ set(PLUGIN_LIBRARIES "")
 
 # AAX stuff is NDA, so actual content it's hidden from the public repo
 option(WANT_AAX "Build the AAX plugin (requires the AAX SDK in modules/aax)" OFF)
+set(AAX_SOURCES "")
 if (WANT_AAX)
-    list(APPEND PLUGIN_SOURCES
+    set(AAX_SOURCES
         modules/aax/src/aax_port.cpp
         modules/aax/src/Exports.cpp
         modules/aax/AAX_Unity.cpp)
@@ -321,9 +323,31 @@ if (APPLE)
         COMMAND ${CMAKE_COMMAND} -E echo "Installing ${CMAKE_BINARY_DIR}/${PROJECT_NAME}.vst3 to ~/Library/Audio/Plug-Ins/VST3/"
         COMMAND ${CMAKE_COMMAND} -E copy_directory "${CMAKE_BINARY_DIR}/${PROJECT_NAME}.vst3" "~/Library/Audio/Plug-Ins/VST3/${PROJECT_NAME}.vst3"
     )
+
+    if (WANT_AAX)
+        add_library(${PROJECT_NAME}_aax MODULE ${PLUGIN_SOURCES} ${AAX_SOURCES})
+        configure_info_plist(${PROJECT_NAME}_aax ${AAX_BUNDLE_ID} "BNDL" "aaxplugin")
+        file(TOUCH_NOCREATE "${CMAKE_BINARY_DIR}/${PROJECT_NAME}.aaxplugin/Contents/PkgInfo")
+        file(WRITE "${CMAKE_BINARY_DIR}/${PROJECT_NAME}.aaxplugin/Contents/PkgInfo" "BNDL????")
+
+        set(AAX_OPTIONS ${PLUGIN_OPTIONS})
+        list(REMOVE_ITEM AAX_OPTIONS -fno-exceptions)
+
+        target_compile_definitions(${PROJECT_NAME}_aax PRIVATE ${PLUGIN_DEFINITIONS} CPLUG_BUILD_AAX)
+        target_link_libraries(${PROJECT_NAME}_aax PRIVATE ${PLUGIN_LIBRARIES})
+        target_include_directories(${PROJECT_NAME}_aax PRIVATE ${PLUGIN_INCLUDE})
+        target_compile_options(${PROJECT_NAME}_aax PRIVATE ${AAX_OPTIONS})
+        target_precompile_headers(${PROJECT_NAME}_aax PRIVATE src/common.h)
+
+        # add_custom_command(TARGET ${PROJECT_NAME}_aax POST_BUILD
+        #     COMMAND ${CMAKE_COMMAND} -E echo "Installing ${CMAKE_BINARY_DIR}/${PROJECT_NAME}.aaxplugin to /Library/Application Support/Avid/Audio/Plug-Ins/"
+        #     COMMAND ${CMAKE_COMMAND} -E copy_directory "${CMAKE_BINARY_DIR}/${PROJECT_NAME}.aaxplugin" "/Library/Application Support/Avid/Audio/Plug-Ins/${PROJECT_NAME}.aaxplugin"
+        # )
+    endif()
 elseif(WIN32)
     add_library(${PROJECT_NAME}_plugin MODULE
         ${PLUGIN_SOURCES}
+        ${AAX_SOURCES}
         modules/CPLUG/src/cplug_clap.c
         modules/CPLUG/src/cplug_vst3.c)
     set_target_properties(${PROJECT_NAME}_plugin PROPERTIES

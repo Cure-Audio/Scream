@@ -258,11 +258,11 @@ extern unsigned long long SVG_DATA_One_shot_icon[];
 extern unsigned long long SVG_DATA_Crotchet[];
 
 static const unsigned long long* SVGS[] = {
-    SVG_DATA_Cure_Audio,       SVG_DATA_Exacoustics_white, SVG_DATA_Exacoustics_colour, SVG_DATA_PT_Select,
-    SVG_DATA_PT_Flat,          SVG_DATA_PT_Ramp_Up,        SVG_DATA_PT_Ramp_Down,       SVG_DATA_PT_Concave_Up,
-    SVG_DATA_PT_Concave_Down,  SVG_DATA_PT_Convex_Up,      SVG_DATA_PT_Convex_Down,     SVG_DATA_PT_Cosine_Up,
-    SVG_DATA_PT_Cosine_Down,   SVG_DATA_PT_Tri_Up,         SVG_DATA_PT_Cosine_UpDown,   SVG_DATA_Dice,
-    SVG_DATA_Pencil,           SVG_DATA_Loop_icon,         SVG_DATA_Retrig_icon,        SVG_DATA_One_shot_icon,
+    SVG_DATA_Cure_Audio,      SVG_DATA_Exacoustics_white, SVG_DATA_Exacoustics_colour, SVG_DATA_PT_Select,
+    SVG_DATA_PT_Flat,         SVG_DATA_PT_Ramp_Up,        SVG_DATA_PT_Ramp_Down,       SVG_DATA_PT_Concave_Up,
+    SVG_DATA_PT_Concave_Down, SVG_DATA_PT_Convex_Up,      SVG_DATA_PT_Convex_Down,     SVG_DATA_PT_Cosine_Up,
+    SVG_DATA_PT_Cosine_Down,  SVG_DATA_PT_Tri_Up,         SVG_DATA_PT_Cosine_UpDown,   SVG_DATA_Dice,
+    SVG_DATA_Pencil,          SVG_DATA_Loop_icon,         SVG_DATA_Retrig_icon,        SVG_DATA_One_shot_icon,
     SVG_DATA_Crotchet,
 };
 xstatic_assert(ARRLEN(SVGS) == ICON_COUNT, "");
@@ -370,17 +370,16 @@ void icons_end_frame(IconMap* m)
 
 static sg_pipeline make_alpha_blend_pipeline(sg_shader shd)
 {
-    return sg_make_pipeline(&(sg_pipeline_desc){
-        .shader    = shd,
-        .colors[0] = {
-            .write_mask = SG_COLORMASK_RGBA,
-            .blend      = {
-                     .enabled          = true,
-                     .src_factor_rgb   = SG_BLENDFACTOR_SRC_ALPHA,
-                     .src_factor_alpha = SG_BLENDFACTOR_ONE,
-                     .dst_factor_rgb   = SG_BLENDFACTOR_ONE_MINUS_SRC_ALPHA,
-                     .dst_factor_alpha = SG_BLENDFACTOR_ONE,
-            }}});
+    return sg_make_pipeline(&(sg_pipeline_desc){.shader    = shd,
+                                                .colors[0] = {
+                                                    .write_mask = SG_COLORMASK_RGBA,
+                                                    .blend      = {
+                                                             .enabled          = true,
+                                                             .src_factor_rgb   = SG_BLENDFACTOR_SRC_ALPHA,
+                                                             .src_factor_alpha = SG_BLENDFACTOR_ONE,
+                                                             .dst_factor_rgb   = SG_BLENDFACTOR_ONE_MINUS_SRC_ALPHA,
+                                                             .dst_factor_alpha = SG_BLENDFACTOR_ONE,
+                                                    }}});
 }
 
 void* pw_create_gui(void* _plugin, void* _pw)
@@ -943,8 +942,8 @@ void do_knob_shader(void* uptr)
 // #include <Windows.h>
 struct HWND__;
 struct HINSTANCE__;
-typedef struct HWND__*       HWND;
-typedef struct HINSTANCE__*  HINSTANCE;
+typedef struct HWND__*                           HWND;
+typedef struct HINSTANCE__*                      HINSTANCE;
 extern __declspec(dllimport) HINSTANCE __stdcall ShellExecuteA(
     _In_opt_ HWND        hwnd,
     _In_opt_ const char* lpOperation,
@@ -2475,6 +2474,8 @@ void pw_tick(void* _gui)
                 plugin_type_name = "CLAP";
             if (plugin_type == CPLUG_PLUGIN_IS_AUV2)
                 plugin_type_name = "Audio Unit";
+            if (plugin_type == CPLUG_PLUGIN_IS_AAX)
+                plugin_type_name = "AAX";
 #ifdef _WIN32
             const char* os_name = "Windows";
 #elif __APPLE__
